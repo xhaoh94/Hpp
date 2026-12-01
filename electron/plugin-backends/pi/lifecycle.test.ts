@@ -1,6 +1,8 @@
 import { EventEmitter } from "events";
+import { tmpdir } from "os";
+import { join } from "path";
 import { PassThrough } from "stream";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "../../../src/types/ipc";
 
 const spawnMock = vi.hoisted(() => vi.fn());
@@ -50,6 +52,13 @@ const respondToInit = (
 describe("Pi lifecycle", () => {
   beforeEach(() => {
     spawnMock.mockReset();
+    // 宿主一定会注入数据目录；测试显式给定，避免本地已设置 HPP_DATA_DIR、
+    // 而 CI 环境没有时 init 走到「插件宿主未提供数据目录」。
+    vi.stubEnv("HPP_DATA_DIR", join(tmpdir(), "hpp-pi-lifecycle-test"));
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("ignores output from a replaced Pi worker", () => {
