@@ -2586,9 +2586,8 @@
   border-radius: 8px;
 }
 
-/* 思考运行中：灯泡亮度脉动（次级灰 ↔ 主题高亮色）；吸顶跳转高亮同款 */
-.chat-process-thinking-toggle.running,
-.chat-process-thinking-row.jump-highlight .chat-process-thinking-toggle {
+/* 思考运行中：灯泡亮度脉动（次级灰 ↔ 主题高亮色） */
+.chat-process-thinking-toggle.running {
   animation: chat-thinking-bulb-pulse 2.4s ease-in-out infinite;
 }
 
@@ -2604,7 +2603,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-process-thinking-row.jump-highlight .chat-process-thinking-toggle,
   .chat-process-thinking-toggle.running {
     /* 静态亮色灯泡，不再脉动：1ms 无限循环会把平滑呼吸压成高频闪烁。 */
     animation: none;

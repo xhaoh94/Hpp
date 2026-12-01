@@ -1310,8 +1310,6 @@ export function ProcessBlock({
   const stickyElementRef = useRef<HTMLDivElement | null>(null);
   const thinkingRowsRef = useRef(new Map<string, HTMLElement>());
   const stickyScrollContainerRef = useRef<HTMLElement | null>(null);
-  const highlightedThinkingRowRef = useRef<HTMLElement | null>(null);
-  const thinkingHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sortedStuckThinkingIds = useMemo(() => {
     const entryOrder = new Map(mergedEntries.map((entry, index) => [entry.id, index]));
     return [...stuckThinkingIds].sort((left, right) => (
@@ -1445,38 +1443,10 @@ export function ProcessBlock({
     window.removeEventListener("resize", refreshStickyState);
   }, [refreshStickyState]);
 
-  useEffect(() => () => {
-    if (thinkingHighlightTimerRef.current) clearTimeout(thinkingHighlightTimerRef.current);
-    highlightedThinkingRowRef.current?.classList.remove("jump-highlight");
-  }, []);
-
   const scrollToProcess = useCallback(() => {
     const target = processToggleElementRef.current;
     const container = stickyScrollContainerRef.current;
     if (target && container) scrollTargetBelowSticky(container, target);
-  }, []);
-
-  const scrollToStuckThinking = useCallback((entryId: string) => {
-    const container = stickyScrollContainerRef.current;
-    if (!container) return;
-    const row = thinkingRowsRef.current.get(entryId);
-    if (!row) return;
-
-    scrollTargetBelowSticky(container, row, () => {
-      if (thinkingHighlightTimerRef.current) clearTimeout(thinkingHighlightTimerRef.current);
-      highlightedThinkingRowRef.current?.classList.remove("jump-highlight");
-      // Force a style flush so clicking the same locator repeatedly restarts the
-      // animation instead of leaving the previous animation at its final frame.
-      row.classList.remove("jump-highlight");
-      void row.offsetWidth;
-      row.classList.add("jump-highlight");
-      highlightedThinkingRowRef.current = row;
-      thinkingHighlightTimerRef.current = setTimeout(() => {
-        row.classList.remove("jump-highlight");
-        if (highlightedThinkingRowRef.current === row) highlightedThinkingRowRef.current = null;
-        thinkingHighlightTimerRef.current = null;
-      }, 2_300);
-    });
   }, []);
 
   const stickyLocator = (
@@ -1496,9 +1466,9 @@ export function ProcessBlock({
                   type="button"
                   className="chat-process-sticky-thinking"
                   data-thinking-id={entryId}
-                  title={`定位到第 ${index + 1} 条思考`}
-                  aria-label={`定位到第 ${index + 1} 条思考`}
-                  onClick={() => scrollToStuckThinking(entryId)}
+                  title={`折叠第 ${index + 1} 条思考`}
+                  aria-label={`折叠第 ${index + 1} 条思考`}
+                  onClick={() => onToggleEntry(messageId, entryId, undefined, false)}
                 >
                   <ProcessEntryIcon type="thinking" />
                   {sortedStuckThinkingIds.length > 1 && (

@@ -77,7 +77,7 @@ describe("ProcessBlock", () => {
     const styles = readFileSync(resolve("src/components/layout/ChatPanel.css"), "utf8");
     expect(source).toContain("const sortedStuckThinkingIds = useMemo");
     expect(source).toContain("chat-process-sticky-thinking-list");
-    expect(source).toContain("定位到第 ${index + 1} 条思考");
+    expect(source).toContain("折叠第 ${index + 1} 条思考");
     expect(styles).toContain("--chat-process-thinking-button-width: 44px");
     expect(styles).toContain("--chat-content-horizontal-gutter: 104px");
     expect(styles).toContain("width: calc(100% - var(--chat-content-horizontal-gutter))");
@@ -146,21 +146,15 @@ describe("ProcessBlock", () => {
     expect(getStickyButtonStackHeight([28, 28, 30])).toBe(94);
   });
 
-  it("restarts a breathing highlight on the thinking row after a locator jump", () => {
+  it("collapses a stuck thinking row when its locator is clicked", () => {
     const source = readFileSync(resolve("src/components/layout/ProcessBlock.tsx"), "utf8");
     const styles = readFileSync(resolve("src/components/layout/ChatPanel.css"), "utf8");
-    expect(source).toContain('row.classList.add("jump-highlight")');
-    expect(source).toContain("void row.offsetWidth");
-    expect(source).toContain("getStickyVisualBottom(container, target)");
-    expect(source).toContain("requestAnimationFrame(() => {");
-    expect(source).toContain('behavior: "auto"');
-    expect(source).not.toContain("STICKY_NEAR_JUMP_DISTANCE");
-    expect(styles).toContain(".chat-process-thinking-row.jump-highlight");
-    expect(styles).toContain("chat-thinking-bulb-pulse");
-    // 跳转高亮与思考中灯泡一致：亮度脉动，不产生矩形背景或直角扩散边框。
-    expect(styles).not.toContain("background-color: color-mix(in srgb, var(--accent-color) 18%");
-    expect(styles).not.toContain("box-shadow: 0 0 0 5px");
-    expect(styles).not.toContain("transform: scale(1.2)");
+    // 吸顶思考按钮不再跳回思考开头，点击直接把该条思考折叠起来。
+    expect(source).toContain("onClick={() => onToggleEntry(messageId, entryId, undefined, false)}");
+    expect(source).toContain("折叠第 ${index + 1} 条思考");
+    expect(source).not.toContain("scrollToStuckThinking");
+    expect(source).not.toContain("jump-highlight");
+    expect(styles).not.toContain("jump-highlight");
   });
 
   it("sweeps a narrow shimmer across the collapsed thinking preview while running", () => {
