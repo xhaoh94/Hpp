@@ -44,7 +44,9 @@ import {
   getModelThinkingLevels,
   isModelThinkingLevelSelectable,
   normalizeModelThinkingLevel,
+  normalizeSupportedThinkingLevels,
   normalizeThinkingLevelId,
+  THINKING_LEVELS,
 } from "@shared/models";
 import type { AgentActionCatalogEntry, AgentActionInvocation } from "@shared/agent-actions";
 import { normalizeAgentPermissionMode, type AgentPermissionMode } from "@shared/agent-permissions";
@@ -259,7 +261,7 @@ const reconcileThinkingForModel = async (
   const requestedThinking = rememberedThinking || await getSessionThinkingOrDefault(sessionId, agentId);
   const effectiveThinking = normalizeModelThinkingLevel(requestedThinking, model);
   const thinkingResult = await window.electronAPI.agentSetThinkingLevel(effectiveThinking, sessionId);
-  if (!thinkingResult.success) throw new Error("THINKING_LEVEL_FAILED");
+  if (!thinkingResult.success) throw new Error(thinkingResult.error || "THINKING_LEVEL_FAILED");
   saveSessionThinking(sessionId, effectiveThinking);
   saveSessionModelThinking(sessionId, model, effectiveThinking);
   if (useProjectStore.getState().activeSessionId === sessionId) {
@@ -371,30 +373,43 @@ async function runInitialization(
       logInitTiming(`models-ready=${models.length}`);
     }
     if (createdRuntime) {
+      // 沿用的模型/思考档位只是用户上次的选择，不是会话能否启动的前提：
+      // 模型失效（渠道被删、模型下架、上游不可用）时不自动换成别的模型，
+      // 也不把会话判成启动失败；保持选择不变，等发消息时由后端如实报错。
+      let modelReady = false;
       if (selectedModel) {
         saveSessionModel(sessionId, selectedModel);
         console.info(`[agent] init(${sessionId}): selecting model ${selectedModel.provider}/${selectedModel.id}`);
-        const modelResult = await window.electronAPI.agentSetModel(selectedModel.provider, selectedModel.id, sessionId);
-        if (!modelResult.success) throw new Error(modelResult.error || "MODEL_SWITCH_FAILED");
-        const refreshedModels = await window.electronAPI.agentGetModels(sessionId) as ModelInfo[];
-        if (refreshedModels.length > 0) {
-          models = refreshedModels;
-          selectedModel = models.find((model) =>
-            model.provider === selectedModel?.provider && model.id === selectedModel?.id
-          ) || selectedModel;
-          saveSessionModel(sessionId, selectedModel);
+        try {
+          const modelResult = await window.electronAPI.agentSetModel(selectedModel.provider, selectedModel.id, sessionId);
+          if (!modelResult.success) throw new Error(modelResult.error || "MODEL_SWITCH_FAILED");
+          modelReady = true;
+          const refreshedModels = await window.electronAPI.agentGetModels(sessionId) as ModelInfo[];
+          if (refreshedModels.length > 0) {
+            models = refreshedModels;
+            selectedModel = models.find((model) =>
+              model.provider === selectedModel?.provider && model.id === selectedModel?.id
+            ) || selectedModel;
+            saveSessionModel(sessionId, selectedModel);
+          }
+        } catch (error) {
+          console.warn(`[agent] init(${sessionId}): model setup skipped:`, getErrorMessage(error));
         }
       }
 
       const thinkingLevels = getModelThinkingLevels(selectedModel);
-      if (thinkingLevels.length > 0) {
+      if (modelReady && thinkingLevels.length > 0) {
         const requestedThinking = await getSessionThinkingOrDefault(sessionId, session.agentId);
         const thinking = normalizeModelThinkingLevel(requestedThinking, selectedModel);
         console.info(`[agent] init(${sessionId}): setting thinking level ${thinking}`);
-        const thinkingResult = await window.electronAPI.agentSetThinkingLevel(thinking, sessionId);
-        if (!thinkingResult.success) throw new Error("THINKING_LEVEL_FAILED");
-        saveSessionThinking(sessionId, thinking);
-        if (useProjectStore.getState().activeSessionId === sessionId) useChatStore.getState().setThinkingLevel(thinking);
+        try {
+          const thinkingResult = await window.electronAPI.agentSetThinkingLevel(thinking, sessionId);
+          if (!thinkingResult.success) throw new Error(thinkingResult.error || "THINKING_LEVEL_FAILED");
+          saveSessionThinking(sessionId, thinking);
+          if (useProjectStore.getState().activeSessionId === sessionId) useChatStore.getState().setThinkingLevel(thinking);
+        } catch (error) {
+          console.warn(`[agent] init(${sessionId}): thinking level setup skipped:`, getErrorMessage(error));
+        }
       }
     }
     applyActiveModels(sessionId, models, selectedModel);
@@ -1048,7 +1063,7 @@ export async function sendMessage(input: {
         : undefined;
       if (thinking) {
         const thinkingResult = await window.electronAPI.agentSetThinkingLevel(thinking, input.sessionId);
-        if (!thinkingResult.success) throw new Error("THINKING_LEVEL_FAILED");
+        if (!thinkingResult.success) throw new Error(thinkingResult.error || "THINKING_LEVEL_FAILED");
         if (thinking !== storedThinking) {
           saveSessionThinking(input.sessionId, thinking);
           if (chat.activeSessionId === input.sessionId) chat.setThinkingLevel(thinking);
@@ -1221,6 +1236,37 @@ export async function setModel(
   return withModelChangeLock(sessionId, () => setModelInternal(sessionId, model, options));
 }
 
+/**
+ * 档位校验用哪个模型对象：优先带档位声明的那个。
+ * 旧版本的会话持久化记录里可能没有 supportedThinkingLevels，此时以界面上
+ * 当前模型的声明为准，否则会把用户实际配置的档位误判成不支持。
+ */
+const pickThinkingCapabilityModel = <T extends { supportedThinkingLevels?: string[] }>(
+  persisted: T | null | undefined,
+  active: T | null | undefined,
+) => {
+  if (persisted && normalizeSupportedThinkingLevels(persisted.supportedThinkingLevels).length > 0) {
+    return persisted;
+  }
+  return active || persisted || null;
+};
+
+/**
+ * 档位是否可选：
+ * - 模型声明了档位 → 按声明判断；
+ * - 没声明（旧数据/后端未上报能力）→ 只放行 Hpp 已知档位，不给任意字符串开口子，
+ *   真实能不能用由后端最终裁决（例如 claude 会把 minimal/ultra 映射到 SDK 档位）。
+ */
+const canSelectThinkingLevel = (
+  model: { reasoning: boolean; thinkingLevelMode?: "levels" | "toggle"; supportedThinkingLevels?: string[] },
+  level: string,
+) => {
+  if (normalizeSupportedThinkingLevels(model.supportedThinkingLevels).length > 0) {
+    return isModelThinkingLevelSelectable(model, level);
+  }
+  return THINKING_LEVELS.some((candidate) => candidate.id === level);
+};
+
 export async function setThinking(
   sessionId: string,
   level: string,
@@ -1231,19 +1277,25 @@ export async function setThinking(
   // agent is running.
   const normalizedLevel = normalizeThinkingLevelId(level);
   const chat = useChatStore.getState();
-  const knownModel = getSessionModel(sessionId) || (chat.activeSessionId === sessionId ? chat.currentModel : null);
-  if (knownModel && !isModelThinkingLevelSelectable(knownModel, normalizedLevel)) {
+  const knownModel = pickThinkingCapabilityModel(
+    getSessionModel(sessionId),
+    chat.activeSessionId === sessionId ? chat.currentModel : null,
+  );
+  if (knownModel && !canSelectThinkingLevel(knownModel, normalizedLevel)) {
     throw new Error("UNSUPPORTED_THINKING_LEVEL");
   }
   await initializeSession(sessionId);
-  const model = getSessionModel(sessionId) || (chat.activeSessionId === sessionId ? chat.currentModel : null);
-  if (!model || !isModelThinkingLevelSelectable(model, normalizedLevel)) {
+  const model = pickThinkingCapabilityModel(
+    getSessionModel(sessionId),
+    chat.activeSessionId === sessionId ? chat.currentModel : null,
+  );
+  if (!model || !canSelectThinkingLevel(model, normalizedLevel)) {
     throw new Error("UNSUPPORTED_THINKING_LEVEL");
   }
   const previous = getSessionThinking(sessionId) ||
     (useChatStore.getState().activeSessionId === sessionId ? useChatStore.getState().thinkingLevel : "medium");
   const result = await window.electronAPI.agentSetThinkingLevel(normalizedLevel, sessionId);
-  if (!result.success) throw new Error("THINKING_LEVEL_FAILED");
+  if (!result.success) throw new Error(result.error || "THINKING_LEVEL_FAILED");
   saveSessionThinking(sessionId, normalizedLevel);
   saveSessionModelThinking(sessionId, model, normalizedLevel);
   if (useChatStore.getState().activeSessionId === sessionId) useChatStore.getState().setThinkingLevel(normalizedLevel);

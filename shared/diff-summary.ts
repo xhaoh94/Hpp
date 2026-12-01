@@ -1,3 +1,5 @@
+import { isSourceFilePath } from "./source-file";
+
 export type DiffLike = {
   file: string;
   patch?: string;
@@ -5,6 +7,12 @@ export type DiffLike = {
   deletions?: number;
   status?: string;
   statusExplicit?: boolean;
+  /** 工具动作（written/edited/read…）；决定没有 patch 的源码文件是否进 diff 面板。 */
+  action?: string;
+  /** 工具结束时保留的写入标记（见 withoutToolDiffPayload）。 */
+  changed?: boolean;
+  /** 工具执行前快照引用；审核撤销只信任它，不从 patch 反向推导。 */
+  baselineRef?: { before: string | null; after: string | null };
 };
 
 export type DiffFileSummary = {
@@ -16,6 +24,28 @@ export type DiffFileSummary = {
   status?: string;
 };
 
+/** 会产出文件变更的工具动作。 */
+const CHANGE_ACTIONS = new Set([
+  "written", "edited", "modified", "created", "new", "added", "deleted",
+]);
+const LIFECYCLE_STATUSES = new Set(["added", "created", "deleted"]);
+
+export const isProducingDiffAction = (action?: string) =>
+  CHANGE_ACTIONS.has(String(action || "").toLowerCase());
+
+/**
+ * 「确认发生了变更，但拿不到可展示的 diff」。
+ *
+ * 源码文件只要被写入工具触碰，就必须留在 diff 面板里；否则它既进不了
+ * 产物（源码被排除），也不进 diff，用户会以为这次什么都没改。UI 对这种
+ * 条目显示文件行并提示「无法生成差异」，而不是静默丢弃。
+ */
+export const isChangeWithoutDiff = (diff: DiffLike): boolean => (
+  (diff.statusExplicit === true && LIFECYCLE_STATUSES.has(String(diff.status || "")))
+  || (isSourceFilePath(diff.file)
+    && (isProducingDiffAction(diff.action) || diff.changed === true))
+);
+
 type DiffFileAccumulator = DiffFileSummary & {
   patchAdditions: number;
   patchDeletions: number;
@@ -23,6 +53,7 @@ type DiffFileAccumulator = DiffFileSummary & {
   metaDeletions: number;
   seenChanges: Set<string>;
   statusExplicit: boolean;
+  knownChange: boolean;
 };
 
 export const isReversiblePatch = (patch: string) => {
@@ -76,7 +107,9 @@ export function buildDiffSummary(diffs: DiffLike[], projectPath?: string) {
       patches: [],
       seenChanges: new Set<string>(),
       statusExplicit: false,
+      knownChange: false,
     };
+    if (isChangeWithoutDiff(diff)) existing.knownChange = true;
     if (!existing.seenChanges.has(changeKey)) {
       existing.seenChanges.add(changeKey);
       if (trimmedPatch) {
@@ -96,7 +129,16 @@ export function buildDiffSummary(diffs: DiffLike[], projectPath?: string) {
     byFile.set(file, existing);
   }
   const files = Array.from(byFile.values())
-    .map(({ seenChanges: _seen, statusExplicit: _statusExplicit, patchAdditions, patchDeletions, metaAdditions, metaDeletions, ...file }) => ({
+    .map(({
+      seenChanges: _seen,
+      statusExplicit: _statusExplicit,
+      knownChange: _knownChange,
+      patchAdditions,
+      patchDeletions,
+      metaAdditions,
+      metaDeletions,
+      ...file
+    }) => ({
       ...file,
       additions: file.patches.length > 0 ? patchAdditions : metaAdditions,
       deletions: file.patches.length > 0 ? patchDeletions : metaDeletions,
@@ -108,7 +150,9 @@ export function buildDiffSummary(diffs: DiffLike[], projectPath?: string) {
         file.deletions > 0 ||
         file.status === "added" ||
         file.status === "created" ||
-        file.status === "deleted",
+        file.status === "deleted" ||
+        // knownChange 在 map 时被剥掉，用原始 accumulator 判断
+        byFile.get(file.file)?.knownChange === true,
     )
     .sort((left, right) => left.file.localeCompare(right.file));
   return {
@@ -140,7 +184,8 @@ export function collectProcessDiffs(process?: { entries?: ProcessDiffEntry[] }):
       // 变更。读文件以及被 Diff 通道剥离 payload 后仅剩路径的工具条目
       // 不能被误渲染成一个空的 modified 文件。
       const isChangeAction = DIFF_ACTIONS.has(fileAction)
-        || ["created", "new", "added", "deleted"].includes(fileAction);
+        || ["created", "new", "added", "deleted"].includes(fileAction)
+        || file.changed === true;
       const hasLifecycleStatus = !!file.status || file.statusExplicit === true;
       if (!file.file || (!hasPatch && !hasCounts && !isChangeAction && !hasLifecycleStatus)) return;
       const derivedStatus = file.status || (fileAction === "created" || fileAction === "new" || fileAction === "added" ? "added" : fileAction === "deleted" ? "deleted" : "modified");
@@ -154,6 +199,8 @@ export function collectProcessDiffs(process?: { entries?: ProcessDiffEntry[] }):
           additions: Math.max(0, file.additions || 0),
           deletions: Math.max(0, file.deletions || 0),
           status: derivedStatus,
+          ...(fileAction ? { action: fileAction } : {}),
+          ...(file.changed === true ? { changed: true } : {}),
           ...(file.statusExplicit === true ? { statusExplicit: true } : {}),
         });
         return;
@@ -164,6 +211,8 @@ export function collectProcessDiffs(process?: { entries?: ProcessDiffEntry[] }):
         additions: 0,
         deletions: 0,
         status: derivedStatus,
+        ...(fileAction ? { action: fileAction } : {}),
+        ...(file.changed === true ? { changed: true } : {}),
         ...(file.statusExplicit === true ? { statusExplicit: true } : {}),
         seenKeys: new Set<string>(),
       };

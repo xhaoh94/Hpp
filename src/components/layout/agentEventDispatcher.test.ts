@@ -240,6 +240,76 @@ describe("dispatchAgentEvent background subagents", () => {
       .process?.entries[0].subagents?.[0];
     expect(updated).toMatchObject({ id: "sa_1:1", status: "running", message: "新进度" });
   });
+
+  it("settles a terminal background subagent when the entry id no longer matches", () => {
+    const seeded = {
+      id: "message-1",
+      role: "assistant" as const,
+      content: "",
+      timestamp: 1,
+      isStreaming: false,
+      process: {
+        startedAt: 1,
+        endedAt: 2,
+        entries: [{
+          id: "call-bg",
+          type: "subagent" as const,
+          title: "正在工作",
+          timestamp: 1,
+          state: "running" as const,
+          phase: "started" as const,
+          subagents: [{
+            id: "sa_1:1",
+            label: "后台",
+            status: "running" as const,
+            background: true,
+            taskId: "sa_1",
+          }],
+        }],
+      },
+    };
+    useChatStore.setState({
+      activeSessionId: "session-1",
+      messages: [seeded],
+      sessionMessages: { "session-1": [seeded] },
+    });
+
+    const appendProcessEntry = vi.fn();
+    const ensureAssistantContinuation = vi.fn();
+    const controller = {
+      isOpenProjectSession: () => true,
+      getRuntime: () => ({ manualAbortRequested: false, processActive: false, streamStarted: false, turnEventState: "settled" }),
+      cancelAgentEndGrace: vi.fn(),
+      refreshStreamWatchdog: vi.fn(),
+      ensureAssistantContinuation,
+      finishAssistantProcessText: vi.fn(),
+      finishThinkingEntry: vi.fn(),
+      updateInferredPlanSteps: vi.fn(),
+      appendProcessEntry,
+    } as unknown as AgentEventRuntimeController;
+
+    dispatchAgentEvent({
+      type: "subagent_event",
+      sessionId: "session-1",
+      id: "call-bg-terminal",
+      background: true,
+      phase: "completed",
+      state: "completed",
+      subagents: [{
+        id: "sa_1:1",
+        status: "completed",
+        background: true,
+        taskId: "sa_1",
+        completedAt: 100,
+      }],
+    }, controller);
+
+    expect(ensureAssistantContinuation).not.toHaveBeenCalled();
+    expect(appendProcessEntry).not.toHaveBeenCalled();
+    const updated = useChatStore.getState().sessionMessages["session-1"][0]
+      .process?.entries[0].subagents?.[0];
+    expect(updated).toMatchObject({ id: "sa_1:1", status: "completed", completedAt: 100 });
+  });
 });
 
 describe("dispatchAgentEvent host turn", () => {
@@ -276,6 +346,66 @@ describe("dispatchAgentEvent host turn", () => {
       detail: "任务：sa_1、sa_2",
       state: "completed",
     }));
+  });
+
+  it("settles the completed task ids even if their terminal event was skipped", () => {
+    const seeded = {
+      id: "message-1",
+      role: "assistant" as const,
+      content: "",
+      timestamp: 1,
+      isStreaming: false,
+      process: {
+        startedAt: 1,
+        endedAt: 2,
+        entries: [{
+          id: "tool-bg",
+          type: "subagent" as const,
+          title: "正在工作",
+          timestamp: 1,
+          state: "running" as const,
+          subagents: [{
+            id: "claude-subagent-tool-bg",
+            label: "General purpose",
+            status: "running" as const,
+            background: true,
+            taskId: "task-host-turn",
+          }],
+        }],
+      },
+    };
+    useChatStore.setState({
+      activeSessionId: "session-1",
+      messages: [seeded],
+      sessionMessages: { "session-1": [seeded] },
+    });
+
+    const controller = {
+      isOpenProjectSession: () => true,
+      getRuntime: () => ({ manualAbortRequested: false }),
+      cancelAgentEndGrace: vi.fn(),
+      refreshStreamWatchdog: vi.fn(),
+      ensureAssistantContinuation: vi.fn(),
+      finishAssistantProcessText: vi.fn(),
+      finishThinkingEntry: vi.fn(),
+      updateInferredPlanSteps: vi.fn(),
+      appendProcessEntry: vi.fn(),
+    } as unknown as AgentEventRuntimeController;
+
+    dispatchAgentEvent({
+      type: "host_turn_started",
+      sessionId: "session-1",
+      id: "host:settle",
+      reason: "subagent_result",
+      taskIds: ["task-host-turn"],
+      lifecycleRevision: "backend:2",
+      clientUserMessageId: "host:host:2",
+    }, controller);
+
+    const updated = useChatStore.getState().sessionMessages["session-1"][0]
+      .process?.entries[0].subagents?.[0];
+    expect(updated).toMatchObject({ status: "completed", taskId: "task-host-turn" });
+    expect(updated?.completedAt).toBeTypeOf("number");
   });
 });
 

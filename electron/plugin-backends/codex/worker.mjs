@@ -182,7 +182,11 @@ const isCodexTurnFailure = (status) => [
   "canceled",
 ].includes(String(status || "").trim().toLowerCase());
 
-const truncate = (value, maxLength = 1200) => {
+// 与 shared/text-limits.ts 的 PROCESS_DETAIL_MAX_CHARS 保持一致。
+// 本文件是原样拷贝到 out/main 的 worker，运行时拿不到 shared/，不能 import。
+const PROCESS_DETAIL_MAX_CHARS = 1200;
+
+const truncate = (value, maxLength = PROCESS_DETAIL_MAX_CHARS) => {
   const text = String(value || "");
   if (text.length <= maxLength) return text;
   return `${text.slice(0, maxLength)}...`;
@@ -587,14 +591,14 @@ const requestThreadTurns = async (sourceThreadId) => {
     ["thread/turns/list", {
       threadId: sourceThreadId,
       cursor: null,
-      limit: 1000,
+      limit: THREAD_TURNS_PAGE_LIMIT,
       sortDirection: "asc",
       itemsView: "full",
     }],
     ["thread/turns/list", {
       threadId: sourceThreadId,
       cursor: null,
-      limit: 1000,
+      limit: THREAD_TURNS_PAGE_LIMIT,
       sortDirection: "asc",
     }],
   ];

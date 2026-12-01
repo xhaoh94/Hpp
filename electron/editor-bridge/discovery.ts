@@ -1,6 +1,7 @@
-import { app } from "electron";
 import { mkdir, rename, rm, writeFile } from "fs/promises";
 import { join } from "path";
+
+import { getHppDataDir } from "../utils/hpp-data-dir";
 
 import {
   EDITOR_BRIDGE_DISCOVERY_FILENAME,
@@ -8,7 +9,7 @@ import {
 } from "../../shared/editor-bridge-protocol";
 
 export function getEditorBridgeDirectory() {
-  return join(app.getPath("userData"), "hpp-data");
+  return getHppDataDir();
 }
 
 export function getEditorBridgeDiscoveryPath() {

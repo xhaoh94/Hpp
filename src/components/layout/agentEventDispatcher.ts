@@ -506,6 +506,19 @@ export function dispatchAgentEvent(event: AgentEvent, controller: AgentEventRunt
       const taskIds = Array.isArray(event.taskIds)
         ? event.taskIds.map((value) => String(value || "")).filter(Boolean)
         : [];
+      // 宿主回合是这些后台任务已经结束的直接信号。终态事件可能因为
+      // 回合切换而没落到子任务项上；这里按 taskId 再归并一次，
+      // 否则胶囊会在汇总已经出来后继续显示「后台任务运行中」。
+      if (taskIds.length > 0) {
+        useChatStore.getState().settleBackgroundSubagents(undefined, taskIds.map((taskId) => ({
+          id: taskId,
+          label: "",
+          taskId,
+          status: "completed" as const,
+          background: true,
+          completedAt: Date.now(),
+        })), currentSessionId);
+      }
       appendProcessEntry(currentSessionId, {
         id: `host-turn-${String(event.id || "started")}`,
         type: "status",
@@ -518,6 +531,16 @@ export function dispatchAgentEvent(event: AgentEvent, controller: AgentEventRunt
     }
     case "subagent_event": {
       const draft = getSubagentProcessEntry(event);
+      // 终态后台事件先做一次全量归并：宿主回合切换、条目封口后，
+      // updateLastAssistantProcessEntry 可能匹配不到原条目，
+      // 不归并就会留下永远 running 的子任务，监视窗胶囊不消失。
+      if (event.background === true && draft.state !== "running" && draft.subagents?.length) {
+        useChatStore.getState().settleBackgroundSubagents(
+          draft.id,
+          draft.subagents,
+          currentSessionId,
+        );
+      }
       // 后台子任务在派发它的工具调用返回后仍会持续上报。此时不能
       // ensureAssistantContinuation —— 那会为每条进度新建一条助手消息
       // （空气泡），也会让完成通知重复出现。原地更新原来的 process entry，

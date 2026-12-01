@@ -580,6 +580,24 @@ const availableModels = [{
   reasoning: true,
   input: ["text"],
   thinkingLevelMap: { off: null, minimal: null, low: null, medium: "medium", high: null },
+}, {
+  // 渠道里手选的 Hpp 档位「关闭 + 超强」：ultra 不在 pi SDK 的 ThinkingLevel 里，
+  // 上报时仍要保留，否则运行时只剩关闭、聊天处开不起来。
+  id: "custom-off-ultra-model",
+  name: "Custom Off Ultra",
+  provider: "test-provider",
+  reasoning: true,
+  input: ["text"],
+  thinkingLevelMap: { off: "off", minimal: null, low: null, medium: null, high: null, xhigh: null, max: null, ultra: "ultra" },
+}, {
+  // 标准档位与非标准档位共存：ultra 一并上报；map 里 max 有效，
+  // 用于验证 ultra 请求前映射成 max、回显仍是 ultra。
+  id: "custom-ultra-model",
+  name: "Custom Ultra",
+  provider: "test-provider",
+  reasoning: true,
+  input: ["text"],
+  thinkingLevelMap: { off: "off", minimal: null, low: null, medium: null, high: null, xhigh: null, max: "max", ultra: "ultra" },
 }];
 const configuredDeepSeekModel = {
   id: "deepseek-v4-flash-free",
@@ -916,8 +934,13 @@ const writeFakeSDK = async (runtimeRoot: string) => {
 
 const startWorker = (runtimeRoot: string, agentDir: string, extraEnv: NodeJS.ProcessEnv = {}) => {
   const workerPath = resolve("electron/plugin-backends/pi/worker.mjs");
+  // 真实安装的 Hpp 会把 HPP_DATA_DIR / HPP_MODEL_CONTEXT_CATALOG 写进shell，
+  // startWorker 若原样继承，worker 会读到安装目录里的真实模型目录，mock
+  // registry 的窗口值就永远轮不到被采纳（内置目录优先）。剥离这两个变量，
+  // 让用例只依赖自己写入的 fake registry。
+  const { HPP_DATA_DIR: _dropDataDir, HPP_MODEL_CONTEXT_CATALOG: _dropCatalog, ...cleanEnv } = process.env;
   const child = spawn(process.execPath, [workerPath], {
-    env: { ...process.env, PI_SDK_PACKAGE_ROOT: runtimeRoot, PI_CODING_AGENT_DIR: agentDir, ...extraEnv },
+    env: { ...cleanEnv, PI_SDK_PACKAGE_ROOT: runtimeRoot, PI_CODING_AGENT_DIR: agentDir, ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
   });
   if (process.env.PI_TEST_DEBUG_STDERR === "1") {
@@ -1026,6 +1049,35 @@ describe("Pi SDK worker protocol", () => {
     worker.send({ id: "thinking", type: "setThinkingLevel", level: "xhigh" });
     await expect(worker.waitFor((message) => message.id === "thinking"))
       .resolves.toMatchObject({ type: "thinking_level_changed", level: "off" });
+  });
+
+  it("keeps custom Hpp thinking levels the Pi SDK cannot express and maps them on request", async () => {
+    const worker = startWorker(runtimeRoot, agentDir);
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    await worker.waitFor((message) => message.type === "ready");
+    worker.send({ id: "models", type: "getModels" });
+    const modelsMessage = await worker.waitFor((message) => message.id === "models");
+
+    // 渠道里只选「关闭 + 超强」：ultra 必须上报，非 off 只有 1 档 → 思考开关。
+    expect(modelsMessage.models).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: "custom-off-ultra-model",
+      supportedThinkingLevels: ["off", "ultra"],
+      thinkingLevelMode: "toggle",
+    })]));
+    // 与标准档位共存时同样保留 ultra（下拉）。
+    expect(modelsMessage.models).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: "custom-ultra-model",
+      supportedThinkingLevels: ["off", "max", "ultra"],
+      thinkingLevelMode: "levels",
+    })]));
+
+    // 切到该模型后请求 ultra：SDK 收到映射后的 max，回显仍是用户选的 ultra。
+    worker.send({ id: "switch-ultra", type: "setModel", provider: "test-provider", modelId: "custom-ultra-model" });
+    await worker.waitFor((message) => message.type === "model_changed" && message.id === "switch-ultra");
+    worker.send({ id: "thinking-ultra", type: "setThinkingLevel", level: "ultra" });
+    await expect(worker.waitFor((message) => message.id === "thinking-ultra"))
+      .resolves.toMatchObject({ type: "thinking_level_changed", level: "ultra" });
   });
 
   it("falls back to the SDK built-in catalogue when a configured model omits its capability map", async () => {

@@ -376,6 +376,11 @@ export function resolvePreferredProviderId(state: AgentConfigState, currentProvi
 /** 每个 Agent 最近一次保存/编辑的渠道：重进配置界面时优先选中它。应用级会话内记忆。 */
 const lastEditedProviderByAgent = new Map<string, string>();
 
+/** 本地时区的 YYYY-MM-DD，用来判断签到记录是不是今天的。 */
+function localDateKey(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
 export function AgentConfigModal({ agentId: initialAgentId, onClose, onModelsUpdated }: AgentConfigModalProps) {
   const [agentId, setAgentId] = useState(initialAgentId);
   const agents = useAgentCatalogStore((state) => state.agents);
@@ -465,7 +470,8 @@ export function AgentConfigModal({ agentId: initialAgentId, onClose, onModelsUpd
   const [savingProvider, setSavingProvider] = useState(false);
   // 渠道账号登录（OAuth）：running 期间按钮显示「等待授权…」，hint 是等待文案。
   const [providerLogin, setProviderLogin] = useState<{ running: boolean; hint?: string }>({ running: false });
-  const [checkin, setCheckin] = useState<{ running: boolean; text?: string; ok?: boolean }>({ running: false });
+  // providerId 用来区分渠道：给 A 渠道签到后切到 B，不应该继承 A 的状态。
+  const [checkin, setCheckin] = useState<{ providerId?: string; running: boolean; text?: string; ok?: boolean; done?: boolean }>({ running: false });
   const [checkinSettings, setCheckinSettings] = useState<AgentCreditCheckinSettings>({ enabled: false, time: "08:05" });
   // 签到入口做成一个小弹层：平时只占一个按钮，点开才有「立即领取 / 每天自动领取」。
   const [checkinMenu, setCheckinMenu] = useState<{ top: number; left: number } | null>(null);
@@ -566,6 +572,20 @@ export function AgentConfigModal({ agentId: initialAgentId, onClose, onModelsUpd
     () => config.providers.find((provider) => provider.providerId === selectedProviderId) || null,
     [config.providers, selectedProviderId]
   );
+
+  // 今天这个渠道签过没有：手动领取成功会写回 creditCheckin，每天自动领取也会落同样的记录。
+  const checkinDoneToday = useMemo(() => {
+    const providerId = selectedSavedProvider?.providerId;
+    if (!providerId || checkinSettings.lastRunDate !== localDateKey(new Date())) return false;
+    return (checkinSettings.lastResults || []).some((item) =>
+      item.agentId === agentId
+      && item.providerId === providerId
+      && (item.state === "signed" || item.state === "already"));
+  }, [agentId, checkinSettings, selectedSavedProvider?.providerId]);
+  // 本次领取结果只对发起它的渠道生效，避免切换渠道后串状态。
+  const checkinForSelectedProvider = checkin.providerId !== undefined
+    && checkin.providerId === selectedSavedProvider?.providerId;
+  const checkinDone = (checkinForSelectedProvider && checkin.done === true) || checkinDoneToday;
 
   // 已配置渠道里的全部模型，SubAgent 的模型选择用。
   const providerModelOptions = useMemo(() => {
@@ -930,13 +950,14 @@ export function AgentConfigModal({ agentId: initialAgentId, onClose, onModelsUpd
   const handleClaimCredit = useCallback(async () => {
     const providerId = selectedSavedProvider?.providerId;
     if (!providerId || checkin.running) return;
-    setCheckin({ running: true });
+    setCheckin({ providerId, running: true });
     try {
       const result = await window.electronAPI.agentConfigClaimCredit(agentId, providerId);
       if (!result.success) {
-        setCheckin({ running: false, ok: false, text: result.error || "领取失败" });
+        setCheckin({ providerId, running: false, ok: false, text: result.error || "领取失败" });
         return;
       }
+      const done = result.state === "signed" || result.state === "already";
       const who = result.nickname ? `${result.nickname}：` : "";
       const text =
         result.state === "already"
@@ -944,12 +965,32 @@ export function AgentConfigModal({ agentId: initialAgentId, onClose, onModelsUpd
           : result.state === "signed"
             ? `${who}已领取${result.credit !== undefined ? ` ${result.credit} ` : " "}积分`
             : `${who}${result.message || "领取完成"}`;
-      setCheckin({ running: false, ok: true, text });
+      setCheckin({ providerId, running: false, ok: true, done, text });
       showFloatingToastMessage(text);
+      // 把“今天已签”写回本地记录：关掉弹窗再打开、甚至重启后，按钮仍显示已签到。
+      // 自动领取也写这份记录，读的时候按渠道挑今天的条目。
+      if (done) {
+        const today = localDateKey(new Date());
+        const sameDay = checkinSettings.lastRunDate === today;
+        const previous = sameDay ? (checkinSettings.lastResults || []) : [];
+        void saveCheckinSettings({
+          lastRunDate: today,
+          lastResults: [
+            ...previous.filter((item) => !(item.agentId === agentId && item.providerId === providerId)),
+            {
+              agentId,
+              providerId,
+              ...(selectedSavedProvider?.displayName ? { displayName: selectedSavedProvider.displayName } : {}),
+              ...(result.state ? { state: result.state } : {}),
+              ...(result.credit !== undefined ? { credit: result.credit } : {}),
+            },
+          ],
+        });
+      }
     } catch (error) {
-      setCheckin({ running: false, ok: false, text: error instanceof Error ? error.message : String(error) });
+      setCheckin({ providerId, running: false, ok: false, text: error instanceof Error ? error.message : String(error) });
     }
-  }, [agentId, checkin.running, selectedSavedProvider]);
+  }, [agentId, checkin.running, checkinSettings, saveCheckinSettings, selectedSavedProvider]);
 
   const handleLoginAccount = useCallback(async (options?: { newAccount?: boolean }) => {
     if (!providerConfiguration || providerLogin.running) return;
@@ -2561,14 +2602,18 @@ export function AgentConfigModal({ agentId: initialAgentId, onClose, onModelsUpd
           </div>
           <button
             type="button"
-            className="btn-action agent-config-checkin-now"
+            className={`btn-action agent-config-checkin-now ${checkinDone ? "done" : ""}`}
             onClick={() => void handleClaimCredit()}
-            disabled={checkin.running || !selectedSavedProvider}
+            disabled={checkin.running || checkinDone || !selectedSavedProvider}
           >
-            {checkin.running ? <Loader2 size={13} className="agent-config-spin" /> : <Zap size={13} />}
-            {checkin.running ? "领取中…" : "立即领取"}
+            {checkin.running
+              ? <Loader2 size={13} className="agent-config-spin" />
+              : checkinDone ? <CheckCircle2 size={13} /> : <Zap size={13} />}
+            {checkin.running ? "领取中…" : checkinDone ? "已签到" : "立即领取"}
           </button>
-          {checkin.text && <div className="agent-config-checkin-popover-hint">{checkin.text}</div>}
+          {checkinForSelectedProvider && checkin.text && (
+            <div className="agent-config-checkin-popover-hint">{checkin.text}</div>
+          )}
           <label className="agent-config-checkin-popover-row">
             <input
               type="checkbox"

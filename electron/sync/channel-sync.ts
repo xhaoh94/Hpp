@@ -1,11 +1,12 @@
 import { randomUUID } from "crypto";
-import { app, ipcMain } from "electron";
+import { ipcMain } from "electron";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { dirname, join } from "path";
 import {
   isValidAgentConfigExport,
   type AgentConfigExportData,
 } from "../../shared/agent-config-io";
+import { getHppDataDir } from "../utils/hpp-data-dir";
 import {
   buildChannelSyncServiceUrl,
   CHANNEL_SYNC_DEFAULT_DEPLOY_PATH,
@@ -95,7 +96,7 @@ function emptyFile(): StoredFile {
 }
 
 function getSyncFilePath() {
-  return join(app.getPath("userData"), "hpp-data", FILE_NAME);
+  return join(getHppDataDir(), FILE_NAME);
 }
 
 const TARGET_STATUSES: ChannelSyncTargetStatus[] = [

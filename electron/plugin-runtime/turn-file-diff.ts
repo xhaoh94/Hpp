@@ -1,5 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, normalize, relative } from "node:path";
+import type { ReviewUndoBaselineRef } from "../../shared/review-undo";
+import type { ReviewBaselineSink } from "./baseline-store";
 import {
   countPatchChanges,
   createUnifiedPatch,
@@ -9,10 +11,11 @@ import {
 
 /**
  * 单个文件的快照。content 为 null 表示文件不存在（新增前 / 删除后）；
- * unsupported 表示无法安全参与 diff（目录、二进制、过大、读取失败）。
+ * bytes 保留原始字节，供撤销快照库逐字节落盘；unsupported 表示无法安全
+ * 参与 diff（目录、二进制、过大、读取失败）。
  */
 type FileSnapshot =
-  | { kind: "text"; content: string | null }
+  | { kind: "text"; content: string | null; bytes: Buffer | null; mode: number }
   | { kind: "unsupported" };
 
 export interface ComputedFileDiff {
@@ -22,9 +25,21 @@ export interface ComputedFileDiff {
   deletions: number;
   status: UnifiedFileStatus;
   statusExplicit: boolean;
+  /** 仅当配置了快照库时存在；撤销只信任这份「修改前」引用。 */
+  baselineRef?: ReviewUndoBaselineRef;
 }
 
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
+export interface ResolvedFileDiff {
+  diff: ComputedFileDiff;
+  before: Buffer | null;
+  after: Buffer | null;
+  /** 修改前文件的权限位；文件原本不存在时为 null。 */
+  beforeMode: number | null;
+}
+
+// 与 ReviewUndoService.readSnapshot 保持一致：8MB 会让 8~10MB 的文件
+// 既没有 diff 也没有撤销快照，而主进程其实能安全处理到 10MB。
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
 
 const toPosix = (value: string) => value.replace(/\\/g, "/");
 
@@ -51,14 +66,19 @@ const resolveProjectFile = (
 
 const readSnapshot = (absolute: string): FileSnapshot => {
   try {
-    if (!existsSync(absolute)) return { kind: "text", content: null };
+    if (!existsSync(absolute)) return { kind: "text", content: null, bytes: null, mode: 0 };
     const info = statSync(absolute);
     if (!info.isFile()) return { kind: "unsupported" };
     if (info.size > MAX_FILE_BYTES) return { kind: "unsupported" };
     const buffer = readFileSync(absolute);
     // 含 NUL 字节视作二进制：文本 diff 会破坏其内容，撤销写回同样不安全。
     if (buffer.includes(0)) return { kind: "unsupported" };
-    return { kind: "text", content: buffer.toString("utf8") };
+    return {
+      kind: "text",
+      content: buffer.toString("utf8"),
+      bytes: buffer,
+      mode: info.mode & 0o777,
+    };
   } catch {
     return { kind: "unsupported" };
   }
@@ -103,6 +123,14 @@ export class TurnFileDiffTracker {
    * 反而不如诚实地不出 diff。
    */
   resolve(projectPath: string, filePath: string): ComputedFileDiff | null {
+    return this.resolveWithSnapshots(projectPath, filePath)?.diff ?? null;
+  }
+
+  /**
+   * 与 resolve 判定一致，但额外返回「修改前 / 修改后」的原始字节。
+   * 撤销快照库需要逐字节保存修改前内容，string 往返会丢失非法 UTF-8 序列。
+   */
+  resolveWithSnapshots(projectPath: string, filePath: string): ResolvedFileDiff | null {
     const resolved = resolveProjectFile(projectPath, filePath);
     if (!resolved) return null;
     const baseline = this.baselines.get(resolved.relative);
@@ -125,12 +153,17 @@ export class TurnFileDiffTracker {
 
     const counts = countPatchChanges(patch);
     return {
-      file: resolved.relative,
-      patch,
-      additions: counts.additions,
-      deletions: counts.deletions,
-      status,
-      statusExplicit: status !== "modified",
+      diff: {
+        file: resolved.relative,
+        patch,
+        additions: counts.additions,
+        deletions: counts.deletions,
+        status,
+        statusExplicit: status !== "modified",
+      },
+      before: baseline.bytes,
+      after: current.bytes,
+      beforeMode: baseline.bytes ? baseline.mode : null,
     };
   }
 }
@@ -154,6 +187,8 @@ export class ToolFileDiffFallback {
   /** 本轮已算出的兜底差异，按项目相对路径去重（保留最新累计快照）。 */
   private readonly resolved = new Map<string, ComputedFileDiff>();
 
+  constructor(private readonly baselineSink?: ReviewBaselineSink) {}
+
   reset(): void {
     this.tracker.reset();
     this.resolved.clear();
@@ -168,9 +203,34 @@ export class ToolFileDiffFallback {
   /** tool_end 调用：provider 没给可用补丁时用来自算差异。 */
   resolve(projectPath: string, target: ToolFileTarget): ComputedFileDiff | null {
     if (!FILE_MUTATING_KINDS.has(target.toolKind) || !target.filePath) return null;
-    const diff = this.tracker.resolve(projectPath, target.filePath);
-    if (diff) this.resolved.set(diff.file, diff);
+    const resolved = this.tracker.resolveWithSnapshots(projectPath, target.filePath);
+    if (!resolved) {
+      // 工具把文件改回原样、或快照已不可用时，必须移除上一份累计差异。
+      // 否则回合结束会把旧 diff 重新聚合发出，prepare 会误报
+      // 「文件在此次审核之后又被修改」。
+      const key = resolveProjectFile(projectPath, target.filePath)?.relative;
+      if (key) this.resolved.delete(key);
+      return null;
+    }
+    // 快照落盘失败（磁盘满、超限）不应让 diff 消失：降级为「无撤销引用」，
+    // 审核弹窗会诚实提示该文件无法撤销，而不是整张卡片不可用。
+    const ref = this.persistBaseline(resolved.before, resolved.after, resolved.beforeMode);
+    const diff = ref ? { ...resolved.diff, baselineRef: ref } : resolved.diff;
+    this.resolved.set(diff.file, diff);
     return diff;
+  }
+
+  private persistBaseline(
+    before: Buffer | null,
+    after: Buffer | null,
+    beforeMode: number | null,
+  ): ReviewUndoBaselineRef | undefined {
+    if (!this.baselineSink) return undefined;
+    try {
+      return this.baselineSink.persist(before, after, beforeMode ?? undefined);
+    } catch {
+      return undefined;
+    }
   }
 
   /**

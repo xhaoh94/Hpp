@@ -6,6 +6,12 @@ import { homedir } from "os";
 import { join } from "path";
 import { promisify } from "util";
 
+import {
+  getWindowsLocalAppData as localAppData,
+  getWindowsProgramFiles as programFiles,
+  getWindowsProgramFilesX86 as programFilesX86,
+} from "../utils/windows-paths";
+
 import type {
   EditorBridgeInstallResult,
   EditorBridgeTargetId,
@@ -29,9 +35,6 @@ type EditorTarget = {
 };
 
 const isWindows = () => process.platform === "win32";
-const localAppData = () => process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
-const programFiles = () => process.env.ProgramFiles || "C:\\Program Files";
-const programFilesX86 = () => process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
 
 /**
  * 探测顺序是先绝对路径、再 PATH。编辑器装好但 CLI 没进 PATH 太常见

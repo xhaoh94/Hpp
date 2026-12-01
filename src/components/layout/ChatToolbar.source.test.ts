@@ -65,4 +65,16 @@ describe("chat toolbar permission selector", () => {
     expect(panelSource).toContain("availableModels.length > 0 ? includeCurrentModel(availableModels, currentModel) : []");
     expect(toolbarSource).toContain("暂无可用模型。");
   });
+
+  it("renders the thinking state from the effective level, not the dropdown fallback", () => {
+    // 只选一档的自定义模型：「关」不在档位列表里，工具栏必须按生效值显示“关”；
+    // 旧写法回退到首个档位，导致按钮永远停在“开”，点关也没反应。
+    expect(panelSource).toContain("thinkingLevel={normalizedThinkingLevel}");
+    expect(panelSource).not.toContain("thinkingLevel={currentThinking?.id || thinkingLevel}");
+    expect(panelSource).toContain("thinkingLevels.find((level) => level.id === normalizedThinkingLevel)");
+    // 下拉高亮同样按归一化后的档位比较，避免 “none/off” 之类的别名高亮不上。
+    expect(toolbarSource).toContain("normalizeThinkingLevelId(thinkingLevel) === level.id");
+    // levels 下拉始终保留关闭入口。
+    expect(panelSource).toContain('label: getThinkingLevelLabel("off")');
+  });
 });

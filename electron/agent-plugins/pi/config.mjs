@@ -26,7 +26,10 @@ const getModelsStorePath = () => {
 // 1.0.1 起上游删掉了 shrinkwrap，npm 按默认规则提升到 pi-sdk-runtime/node_modules 顶层。
 // 两条路径都试，且必须真实读到目录才算命中 —— 否则内置能力判定会静默退化成「全是非内置模型」。
 const getBuiltinCatalogDirCandidates = () => {
-  const dataDir = process.env.HPP_DATA_DIR || process.cwd();
+  // 不能退回 process.cwd()：那会去用户打开的项目目录里碰运气，读不到时
+  // 还容易把「路径失效」误判成「没有内置模型」。宿主一定会注入这个变量。
+  const dataDir = String(process.env.HPP_DATA_DIR || "").trim();
+  if (!dataDir) return [];
   const runtimeNodeModules = join(dataDir, "pi-sdk-runtime", "node_modules", "@earendil-works");
   return [
     // 1.0.1+ 的提升布局。
@@ -104,6 +107,10 @@ const readCatalogDir = async (catalogPath) => {
 
 const loadBuiltinCatalog = async () => {
   const candidates = getBuiltinCatalogDirCandidates();
+  if (candidates.length === 0) {
+    console.warn("[pi] HPP_DATA_DIR 未设置，跳过 SDK 内置模型目录探测。");
+    return null;
+  }
   let lastError = null;
   for (const catalogPath of candidates) {
     try {

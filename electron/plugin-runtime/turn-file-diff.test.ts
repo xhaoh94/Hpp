@@ -23,6 +23,18 @@ afterEach(() => {
 });
 
 describe("TurnFileDiffTracker", () => {
+  it("returns the pre-edit mode when a file is deleted", () => {
+    write("run.sh", "#!/bin/sh\n");
+    const tracker = new TurnFileDiffTracker();
+    tracker.capture(projectPath, "run.sh");
+    rmSync(join(projectPath, "run.sh"));
+
+    const resolved = tracker.resolveWithSnapshots(projectPath, "run.sh");
+    expect(resolved?.beforeMode).toBeGreaterThan(0);
+    expect(resolved?.before?.length).toBeGreaterThan(0);
+    expect(resolved?.after).toBeNull();
+  });
+
   it("computes a real patch when the provider reports no diff", () => {
     write("test.txt", "第01行\n第05行：保持不变\n第10行\n");
     const tracker = new TurnFileDiffTracker();
@@ -298,6 +310,32 @@ describe("ToolFileDiffFallback", () => {
 });
 
 describe("buildDiffsFromToolEvent with a computed fallback", () => {
+  it("produces an added-file diff when the file did not exist before the tool", () => {
+    const fallback = new ToolFileDiffFallback();
+    fallback.onToolStart(projectPath, { toolKind: "write_file", filePath: "new.ts" });
+    write("new.ts", "export const created = true;\n");
+    const computed = fallback.resolve(projectPath, { toolKind: "write_file", filePath: "new.ts" });
+
+    expect(computed).toMatchObject({
+      file: "new.ts",
+      status: "added",
+      statusExplicit: true,
+    });
+    expect(computed?.patch).toContain("new file mode 100644");
+    expect(computed?.patch).toContain("+export const created = true;");
+
+    const diffs = buildDiffsFromToolEvent({
+      toolKind: "write_file",
+      filePath: "new.ts",
+      patch: "",
+      status: "added",
+      statusExplicit: true,
+    }, computed);
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0]).toMatchObject({ file: "new.ts", status: "added", statusExplicit: true });
+    expect(diffs[0].additions).toBe(1);
+  });
+
   it("drops a reported modification that carries no patch", () => {
     // 这正是「diff 卡片显示 +0 -0、审核弹窗拒绝撤销」的成因
     expect(buildDiffsFromToolEvent({
@@ -373,6 +411,32 @@ describe("buildDiffsFromToolEvent with a computed fallback", () => {
     expect(diffs).toHaveLength(1);
     expect(diffs[0].patch).toContain("+兜底");
     expect(diffs[0].patch).not.toContain("+patch");
+  });
+
+  it("carries the baseline snapshot reference through to the diff event", () => {
+    // 撤销只信任工具执行前的字节快照；引用必须一路传到渲染层的 diff 条目，
+    // 再随 prepare 请求回传。丢了它，该文件就会被判为不可撤销。
+    const baselineRef = { before: "a".repeat(64), after: "b".repeat(64) };
+    const diffs = buildDiffsFromToolEvent(
+      {
+        toolKind: "edit_file" as never,
+        filePath: "test.txt",
+        patch: "",
+        status: "modified",
+        statusExplicit: true,
+      },
+      {
+        file: "test.txt",
+        patch: "--- a/test.txt\n+++ b/test.txt\n@@ -1 +1 @@\n-旧\n+新\n",
+        additions: 1,
+        deletions: 1,
+        status: "modified",
+        statusExplicit: false,
+        baselineRef,
+      },
+    );
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0].baselineRef).toEqual(baselineRef);
   });
 
   it("falls back to the provider patch when nothing could be computed", () => {

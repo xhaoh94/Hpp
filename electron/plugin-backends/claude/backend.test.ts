@@ -79,6 +79,43 @@ describe("ClaudeSDKAgent busy lifecycle", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it("forwards a host-initiated background completion as a new turn", () => {
+    const events: Record<string, unknown>[] = [];
+    const agent = new ClaudeSDKAgent("session-one", (event) => events.push(event));
+    Object.assign(mutable(agent), {
+      process: { stdin: { writable: true, write: vi.fn() } },
+      isReady: true,
+    });
+
+    mutable(agent).handleWorkerMessage({
+      type: "host_turn_started",
+      id: "host:background-1",
+      reason: "subagent_result",
+      taskIds: ["task-1"],
+      clientUserMessageId: "host:host:background-1",
+    });
+
+    // 宿主回合和用户回合一样占用 turnActive，避免后续输出被当成迟到事件。
+    expect(mutable(agent).turnActive).toBe(true);
+    expect(mutable(agent).activePromptId).toBe("host:background-1");
+    expect(agent.isIdle()).toBe(false);
+
+    mutable(agent).handleWorkerMessage({ type: "message_end", text: "后台任务已完成" });
+    mutable(agent).handleWorkerMessage({ type: "prompt_done", id: "host:background-1" });
+
+    expect(mutable(agent).turnActive).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "host_turn_started",
+      id: "host:background-1",
+      taskIds: ["task-1"],
+      clientUserMessageId: "host:host:background-1",
+    }));
+    // message_end 在未流式输出时补发 stream_delta，随后正常收尾。
+    expect(events).toContainEqual(expect.objectContaining({ type: "stream_delta", delta: "后台任务已完成" }));
+    expect(events).toContainEqual(expect.objectContaining({ type: "stream_end" }));
+    expect(events).toContainEqual(expect.objectContaining({ type: "agent_end" }));
+  });
+
   it("confirms an active-turn guidance only after acceptance and matching delivery", async () => {
     const events: Record<string, unknown>[] = [];
     const agent = new ClaudeSDKAgent("session-one", (event) => events.push(event));

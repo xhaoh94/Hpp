@@ -161,6 +161,11 @@ const normalizeAgentCompactionConfig = (value) => {
 // 时已用 keepRecentTokens 定稿，抬高它不会改变摘要覆盖的历史范围。
 const MIN_COMPACTION_SUMMARY_RESERVE_TOKENS = 32768;
 const COMPACTION_THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+// pi SDK 的 ThinkingLevel 只到 max（见 @earendil-works/pi-agent-core 的 types.d.ts），
+// 而 Hpp 档位表里还有更高的 ultra。渠道配置里的自定义档位要保留给界面
+//（否则“关闭 + 超强”在运行时只剩关闭），交给 SDK 前映射到最接近的 max。
+const HPP_TO_PI_THINKING_LEVEL = { ultra: "max" };
+const toPiThinkingLevel = (level) => HPP_TO_PI_THINKING_LEVEL[level] || level;
 // 压缩是“总结”任务：思考内容与被截断的正文共享同一份输出预算。继承聊天档位时
 //（常见 max/xhigh）模型会把预算耗在思考上，正文只剩几十个 token 就被截断；显式选择
 // 高档位的用户仍按其选择执行，只在“跟随聊天”时套一个保守上限。
@@ -1259,7 +1264,7 @@ const getCompactionThinkingLevel = (config, model, inheritedLevel) => {
   if (model?.reasoning !== true) return "off";
   const inherited = config.thinkingLevel === "inherit";
   const requested = inherited
-    ? clampInheritedThinkingLevel(String(inheritedLevel || "off"))
+    ? clampInheritedThinkingLevel(toPiThinkingLevel(String(inheritedLevel || "off")))
     : config.thinkingLevel;
   if (isCompactionThinkingLevelSupported(model, requested)) return requested;
   return ["minimal", "low", "medium", "high", "xhigh", "max"]
@@ -2679,12 +2684,21 @@ const getModelSupportedThinkingLevels = async (model) => {
     return { levels: ["off", "minimal", "low", "medium", "high"], hasDeclaredLevels: false };
   }
   return {
-    levels: PI_STANDARD_THINKING_LEVELS.filter((level) => {
-      const mapped = effectiveMap[level];
-      if (mapped === null) return false;
-      if (level === "xhigh" || level === "max") return mapped !== undefined;
-      return true;
-    }),
+    levels: [
+      ...PI_STANDARD_THINKING_LEVELS.filter((level) => {
+        const mapped = effectiveMap[level];
+        if (mapped === null) return false;
+        if (level === "xhigh" || level === "max") return mapped !== undefined;
+        return true;
+      }),
+      // 渠道配置里手选的非标准档位（如 ultra）也要上报：否则运行时列表会比
+      // 配置少一档，只选「关闭 + 超强」时聊天处就只剩关闭、开不起来。
+      ...Object.keys(effectiveMap).filter((level) =>
+        level
+        && !PI_STANDARD_THINKING_LEVELS.includes(level)
+        && effectiveMap[level] !== null
+      ),
+    ],
     hasDeclaredLevels: true,
   };
 };
@@ -2896,10 +2910,20 @@ const handleCommand = async (command) => {
           modelSwitchActive = false;
         }
       }
-      case "setThinkingLevel":
-        session?.setThinkingLevel(command.level);
-        send({ type: "thinking_level_changed", id: command.id, level: session?.thinkingLevel || command.level });
+      case "setThinkingLevel": {
+        const requested = String(command.level || "");
+        const sdkLevel = toPiThinkingLevel(requested);
+        session?.setThinkingLevel(sdkLevel);
+        // 映射过的档位（ultra → max）要回显用户选的那个：SDK 只认 max，
+        // 回显 max 会让界面在两个标签间抖动。SDK 真降级时仍以 SDK 值为准。
+        const effective = session?.thinkingLevel;
+        send({
+          type: "thinking_level_changed",
+          id: command.id,
+          level: effective && effective !== sdkLevel ? effective : (requested || sdkLevel),
+        });
         break;
+      }
       case "compact": {
         // 手动压缩：与 slash 命令共用同一条 session.compact 路径，SDK 会自己发
         // compaction_start/end，前端据此显示「压缩中」并刷新用量。

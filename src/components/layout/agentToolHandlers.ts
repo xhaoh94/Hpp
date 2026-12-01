@@ -195,6 +195,7 @@ export function handleToolEndEvent(
   const preservedToolFiles = toolFiles.length > 0 ? toolFiles : runtime.activeToolFile[key] || [];
   const displayedToolFiles = toolWarning
     ? preservedToolFiles.filter((file) =>
+        file.changed !== true &&
         file.action !== "edited" &&
         file.action !== "written" &&
         file.action !== "modified" &&

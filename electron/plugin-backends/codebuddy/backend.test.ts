@@ -112,6 +112,135 @@ describe("CodebuddyAgent token usage", () => {
   });
 });
 
+describe("CodebuddyAgent subagent bridge", () => {
+  it("maps the native Agent tool to a background subagent event", () => {
+    const events: Record<string, unknown>[] = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event));
+    startChatTurn(agent);
+
+    mutable(agent).handleLine(line({
+      type: "assistant",
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "tool-agent-1",
+          name: "Agent",
+          input: {
+            subagent_type: "general-purpose",
+            description: "搜索硬编码",
+            prompt: "搜索硬编码兜底",
+            run_in_background: true,
+          },
+        }],
+        usage: {},
+      },
+    }), 1);
+
+    expect(events.find((event) => event.type === "subagent_event")).toMatchObject({
+      id: "tool-agent-1",
+      background: true,
+      state: "running",
+      subagents: [expect.objectContaining({
+        background: true,
+        status: "running",
+        title: "搜索硬编码",
+      })],
+    });
+    // Agent 工具不能再变成普通工具卡片。
+    expect(events.some((event) => event.type === "tool_start")).toBe(false);
+  });
+
+  it("updates the subagent from task events and suppresses its child text", () => {
+    const events: Record<string, unknown>[] = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event));
+    startChatTurn(agent);
+
+    mutable(agent).handleLine(line({
+      type: "assistant",
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "tool-agent-2",
+          name: "Agent",
+          input: { subagent_type: "Explore", description: "检查后端", prompt: "检查" },
+        }],
+        usage: {},
+      },
+    }), 1);
+    mutable(agent).handleLine(line({
+      type: "system",
+      subtype: "task_started",
+      task_id: "task-agent-2",
+      tool_use_id: "tool-agent-2",
+      task_type: "Agent",
+      description: "检查后端",
+    }), 1);
+    mutable(agent).handleLine(line({
+      type: "assistant",
+      parent_tool_use_id: "tool-agent-2",
+      message: { content: [{ type: "text", text: "子 Agent 内部输出" }], usage: {} },
+    }), 1);
+    mutable(agent).handleLine(line({
+      type: "system",
+      subtype: "task_notification",
+      task_id: "task-agent-2",
+      tool_use_id: "tool-agent-2",
+      status: "completed",
+      summary: "检查完成",
+    }), 1);
+
+    expect(events.some((event) => event.type === "stream_delta" && event.delta === "子 Agent 内部输出")).toBe(false);
+    // 所有进度/终态事件都必须沿用同一个子任务 id，否则渲染层旧 id 会永远 running。
+    expect(events
+      .filter((event) => event.type === "subagent_event")
+      .flatMap((event) => (event.subagents as Array<{ id?: string }>) || [])
+      .every((subagent) => subagent.id === "codebuddy-subagent-tool-agent-2"))
+      .toBe(true);
+    expect(events.filter((event) => event.type === "subagent_event").at(-1)).toMatchObject({
+      id: "tool-agent-2",
+      state: "completed",
+      subagents: [expect.objectContaining({
+        id: "codebuddy-subagent-tool-agent-2",
+        taskId: "task-agent-2",
+        status: "completed",
+        message: "检查完成",
+      })],
+    });
+  });
+
+  it("keeps stdin open after result while a background subagent is running", () => {
+    const events: Record<string, unknown>[] = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event));
+    startChatTurn(agent);
+    const end = vi.fn();
+    Object.assign(mutable(agent), {
+      proc: { stdin: { write: vi.fn(), writableEnded: false, destroyed: false, end }, exitCode: null },
+    });
+
+    mutable(agent).handleLine(line({
+      type: "assistant",
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "tool-agent-bg",
+          name: "Agent",
+          input: {
+            subagent_type: "general-purpose",
+            description: "后台搜索",
+            prompt: "搜索",
+            run_in_background: true,
+          },
+        }],
+        usage: {},
+      },
+    }), 1);
+    mutable(agent).handleLine(line({ type: "result", is_error: false, usage: {} }), 1);
+
+    expect(end).not.toHaveBeenCalled();
+    expect(events).toContainEqual(expect.objectContaining({ type: "stream_end" }));
+  });
+});
+
 describe("buildStreamJsonUserMessage", () => {
   it("把图片编码成 stream-json 的 image block", () => {
     const payload = JSON.parse(buildStreamJsonUserMessage("看图", [

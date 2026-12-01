@@ -93,7 +93,8 @@ describe("Claude subagent bridge", () => {
       detail: "Inspect the backend",
       prompt: "Inspect the backend and report findings.",
       subagents: [expect.objectContaining({
-        id: "agent-explore-1",
+        id: "claude-subagent-tool-task-1",
+        taskId: "agent-explore-1",
         label: "Explore",
         // Task 没有 title 参数，description 简述被当界面标题透传。
         title: "Inspect the backend",
@@ -145,10 +146,105 @@ describe("Claude subagent bridge", () => {
       state: "running",
       background: true,
       subagents: [expect.objectContaining({
-        id: "task-background-1",
+        id: "claude-subagent-tool-background-1",
+        taskId: "task-background-1",
         label: "Research",
         status: "running",
+        background: true,
       })],
+    }));
+  });
+
+  it("honors the SDK's is_backgrounded flag and keeps the task visible after the turn", () => {
+    const events: AgentEvent[] = [];
+    const agent = new ClaudeSDKAgent("session-background-flag", (event) => events.push(event as AgentEvent));
+    const internals = agent as unknown as ClaudeInternals;
+    internals.activePromptId = "prompt-one";
+    internals.turnActive = true;
+
+    internals.handleWorkerMessage({
+      type: "subagent_started",
+      toolUseId: "tool-background-2",
+      taskId: "task-background-2",
+      taskType: "local_agent",
+      description: "搜索硬编码兜底",
+      status: "running",
+      is_backgrounded: true,
+    });
+
+    expect(getSubagentEvents(events).at(-1)).toEqual(expect.objectContaining({
+      background: true,
+      state: "running",
+      subagents: [expect.objectContaining({
+        id: "claude-subagent-tool-background-2",
+        taskId: "task-background-2",
+        status: "running",
+        background: true,
+      })],
+    }));
+
+    // 主回合结束后，后台任务仍可能完成；更新不能被 turnActive 闸门挡住。
+    internals.activePromptId = null;
+    internals.turnActive = false;
+    internals.handleWorkerMessage({
+      type: "subagent_update",
+      toolUseId: "tool-background-2",
+      taskId: "task-background-2",
+      taskType: "local_agent",
+      status: "completed",
+    });
+
+    expect(getSubagentEvents(events).at(-1)).toEqual(expect.objectContaining({
+      background: true,
+      state: "completed",
+      subagents: [expect.objectContaining({
+        id: "claude-subagent-tool-background-2",
+        taskId: "task-background-2",
+        status: "completed",
+        background: true,
+      })],
+    }));
+  });
+
+  it("keeps a status-less background update running until a terminal status arrives", () => {
+    const events: AgentEvent[] = [];
+    const agent = new ClaudeSDKAgent("session-background-progress", (event) => events.push(event as AgentEvent));
+    const internals = agent as unknown as ClaudeInternals;
+    internals.activePromptId = "prompt-one";
+    internals.turnActive = true;
+
+    // SDK 的后台 Agent 常常只发 task_progress/task_updated，不带 status。
+    internals.handleWorkerMessage({
+      type: "subagent_update",
+      toolUseId: "tool-background-progress",
+      taskId: "task-background-progress",
+      taskType: "local_agent",
+      description: "读取布局文件",
+      is_backgrounded: true,
+    });
+
+    expect(getSubagentEvents(events).at(-1)).toEqual(expect.objectContaining({
+      background: true,
+      state: "running",
+      subagents: [expect.objectContaining({
+        id: "claude-subagent-tool-background-progress",
+        taskId: "task-background-progress",
+        status: "running",
+        background: true,
+      })],
+    }));
+
+    internals.handleWorkerMessage({
+      type: "subagent_update",
+      toolUseId: "tool-background-progress",
+      taskId: "task-background-progress",
+      taskType: "local_agent",
+      status: "completed",
+    });
+
+    expect(getSubagentEvents(events).at(-1)).toEqual(expect.objectContaining({
+      state: "completed",
+      subagents: [expect.objectContaining({ status: "completed" })],
     }));
   });
 
@@ -198,8 +294,51 @@ describe("Claude subagent bridge", () => {
 
     expect(getSubagentEvents(events).at(-1)).toEqual(expect.objectContaining({
       subagents: [expect.objectContaining({
-        id: "agent-title-1",
+        id: "claude-subagent-tool-title-1",
+        taskId: "agent-title-1",
         title: "审查风险",
+      })],
+    }));
+  });
+
+  it("keeps a background Agent running after its launch receipt", () => {
+    const events: AgentEvent[] = [];
+    const agent = new ClaudeSDKAgent("session-bg-receipt", (event) => events.push(event as AgentEvent));
+    const internals = agent as unknown as ClaudeInternals;
+    internals.turnActive = true;
+
+    const input = {
+      description: "后台搜索",
+      prompt: "搜索硬编码兜底",
+      subagent_type: "Explore",
+      run_in_background: true,
+    };
+    internals.handleWorkerMessage({
+      type: "tool_execution_start",
+      toolUseId: "tool-bg-receipt",
+      toolName: "Agent",
+      input,
+    });
+    internals.handleWorkerMessage({
+      type: "tool_execution_end",
+      toolUseId: "tool-bg-receipt",
+      toolName: "Agent",
+      input,
+      toolUseResult: { agentId: "agent-bg-receipt" },
+      output: {
+        content: "Async agent launched successfully. The agent is working in the background.",
+      },
+    });
+
+    // 启动回执不是终态；监视窗必须继续看到 running，直到 task_notification。
+    expect(getSubagentEvents(events).at(-1)).toEqual(expect.objectContaining({
+      background: true,
+      state: "running",
+      subagents: [expect.objectContaining({
+        id: "claude-subagent-tool-bg-receipt",
+        taskId: "agent-bg-receipt",
+        status: "running",
+        background: true,
       })],
     }));
   });

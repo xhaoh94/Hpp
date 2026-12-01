@@ -1,4 +1,5 @@
 import type { ChatMessage } from "@/stores/chat-store";
+import { getFileExtension, isSourceFilePath } from "@shared/source-file";
 
 /** 一轮对话里 Agent 真正“产出”的文件（写/改），不含只读的查看记录。 */
 export type MessageArtifactKind = "image" | "document" | "file";
@@ -34,24 +35,8 @@ const ARTIFACT_EXTENSIONS = new Set([
 
 /**
  * 源码与工程资源文件：它们属于“改了什么”，由 diff 面板负责，永远不是产物。
- *
- * 这一层独立于扩展名白名单：模型即使调用 present_files 把改过的 .lua/.prefab
- * 声明成交付物，也不能混进产物清单——presented 只豁免位置/临时目录限制，
- * 不豁免“这类文件根本不是交付物”的判断。
+ * 扩展名表在 shared/source-file.ts 中与 diff 面板共用。
  */
-const SOURCE_EXTENSIONS = new Set([
-  // 编程语言
-  "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "lua", "py", "rb", "php", "swift",
-  "c", "h", "cc", "cpp", "cxx", "hpp", "hxx", "cs", "java", "kt", "kts", "go", "rs", "scala",
-  "dart", "m", "mm", "vue", "svelte", "astro", "sql", "proto", "graphql",
-  // 样式与标记
-  "css", "scss", "sass", "less", "styl", "xml", "xsl", "xsd",
-  // 工程资源 / 配置 / 脚本
-  "prefab", "unity", "asset", "meta", "fbx", "obj", "blend", "psd", "ai",
-  "json", "jsonc", "yaml", "yml", "toml", "ini", "conf", "cfg", "env", "properties",
-  "sh", "bash", "ps1", "bat", "cmd", "gradle", "groovy", "make", "mk", "dockerfile",
-  "gitignore", "gitattributes", "editorconfig", "lock", "log",
-]);
 
 /**
  * 系统临时目录：写在这里的都是中间脚本 / 调试截图，不是交付物。
@@ -72,12 +57,6 @@ const JUNK_DIRECTORIES = new Set([
   ".next", ".nuxt", ".turbo", "coverage", ".parcel-cache", ".vite",
 ]);
 
-const getExtension = (path: string) => {
-  const match = /\.([a-z\d]+)$/i.exec(path);
-  return match ? match[1].toLowerCase() : "";
-};
-
-/** 与 normalizePath 分开：这里要保留真实大小写语义，只统一分隔符与重复斜杠。 */
 const normalizeLocation = (value: string) =>
   value.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "").toLowerCase();
 
@@ -96,9 +75,7 @@ const isScratchLocation = (path: string, workspacePath?: string) => {
 };
 
 const isArtifactPath = (path: string, workspacePath?: string) =>
-  ARTIFACT_EXTENSIONS.has(getExtension(path)) && !isScratchLocation(path, workspacePath);
-
-const isSourceFile = (path: string) => SOURCE_EXTENSIONS.has(getExtension(path));
+  ARTIFACT_EXTENSIONS.has(getFileExtension(path)) && !isScratchLocation(path, workspacePath);
 
 // 只有这些动作算“产出”；read/listed 属于查看，不是产物。
 const PRODUCING_ACTIONS = new Set(["written", "edited", "modified"]);
@@ -164,7 +141,9 @@ const getEntryArtifactPaths = (entry: CollectEntry): CollectPath[] => {
       paths.push({ path, presented: true });
       continue;
     }
-    if (isDiff || PRODUCING_ACTIONS.has(action)) paths.push({ path, presented: false });
+    if (isDiff || PRODUCING_ACTIONS.has(action) || file.changed === true) {
+      paths.push({ path, presented: false });
+    }
   }
   return paths;
 };
@@ -214,7 +193,7 @@ export function collectMessageArtifacts(
     for (const item of getEntryArtifactPaths(entry as CollectEntry)) {
       // 源码 / 工程资源一律不算产物，模型 present_files 声明了也一样 —— 它们归 diff 面板。
       // presented 的豁免只在位置与扩展名白名单：工作区外的成品、脚本生成的自定义格式照收。
-      if (isSourceFile(item.path)) continue;
+      if (isSourceFilePath(item.path)) continue;
       if (!item.presented && !isArtifactPath(item.path, options.workspacePath)) continue;
       const key = normalizePath(item.path);
       if (seen.has(key) || seenKeys.some((existing) => isSamePath(existing, key)) || deleted.has(key)) continue;

@@ -34,6 +34,12 @@ export interface AgentProcessFile {
   status?: "added" | "deleted" | "modified";
   statusExplicit?: boolean;
   changeKey?: string;
+  /**
+   * 工具结束时保留下来的「确实写入了该文件」标记。tool_end 事件会剥离
+   * patch/action 等 diff 载荷，这个标记用于让 diff 面板与产物清单仍能
+   * 识别出本次写入。
+   */
+  changed?: boolean;
 }
 
 export type AgentSubagentStatus = "pending" | "running" | "completed" | "error" | "interrupted";
@@ -340,6 +346,12 @@ interface ChatState {
   finishLastAssistantCommentary: (itemId: string, content?: string, timestamp?: number, sessionId?: string | null) => void;
   appendLastAssistantProcessEntry: (entry: AgentProcessEntry, sessionId?: string | null) => void;
   updateLastAssistantProcessEntry: (entryId: string, patch: Partial<Omit<AgentProcessEntry, "id">>, sessionId?: string | null) => void;
+  /**
+   * 后台子任务的终态必须落盘到所有对应条目：
+   * 宿主回合切换/条目封口后，单次 updateLastAssistantProcessEntry 可能找不到条目，
+   * 留下一个永远 running 的子任务，监视窗就会一直显示「后台任务运行中」。
+   */
+  settleBackgroundSubagents: (entryId: string | undefined, subagents: AgentSubagent[], sessionId?: string | null) => void;
   removeLastAssistantProcessEntries: (entryIds: string[], sessionId?: string | null) => void;
   /**
    * 压缩把同一轮回复切成两段：把当前这条助手消息封口（结束计时、停止 streaming），
@@ -574,6 +586,14 @@ const mergeProcessEntrySubagents = (
   if (incoming === undefined) return existing;
   const merged = new Map((existing || []).map((subagent) => [subagent.id, subagent] as const));
   for (const subagent of incoming) {
+    // 同一个 taskId 只保留 incoming 里的项：Pi 的后台任务可能在 partial
+    // 事件里出现 sa_x:1 completed + sa_x:2 running，继续合并会把已结束的
+    // 任务永久挂在 running。只删同 taskId 的旧 id，不碰其它子任务。
+    if (subagent.taskId) {
+      for (const [id, previous] of [...merged]) {
+        if (id !== subagent.id && previous.taskId === subagent.taskId) merged.delete(id);
+      }
+    }
     const previous = merged.get(subagent.id);
     merged.set(subagent.id, previous ? mergeSubagentUpdate(previous, subagent) : subagent);
   }
@@ -1193,6 +1213,50 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
       return next;
     })),
+
+  settleBackgroundSubagents: (entryId, subagents, sessionId) =>
+    set((s) => {
+      if (subagents.length === 0) return {};
+      const incomingById = new Map(subagents.map((subagent) => [subagent.id, subagent] as const));
+      const incomingByTaskId = new Map(
+        subagents
+          .filter((subagent) => Boolean(subagent.taskId))
+          .map((subagent) => [subagent.taskId!, subagent] as const),
+      );
+      return updateSessionMessages(s, sessionId, (messages) => {
+        let changed = false;
+        const nextMessages = messages.map((message) => {
+          const process = message.process;
+          if (!process) return message;
+          let messageChanged = false;
+          const entries = process.entries.map((entry) => {
+            if (entry.id !== entryId && !(entry.subagents || []).some((subagent) => (
+              subagent.taskId ? incomingByTaskId.has(subagent.taskId) : false
+            ))) {
+              return entry;
+            }
+            let entryChanged = false;
+            const nextSubagents = (entry.subagents || []).map((subagent) => {
+              if (subagent.background !== true) return subagent;
+              const incoming = incomingById.get(subagent.id)
+                || (subagent.taskId ? incomingByTaskId.get(subagent.taskId) : undefined);
+              if (!incoming) return subagent;
+              const merged = mergeSubagentUpdate(subagent, incoming);
+              if (merged.status === subagent.status && merged.completedAt === subagent.completedAt) return subagent;
+              entryChanged = true;
+              return merged;
+            });
+            if (!entryChanged) return entry;
+            messageChanged = true;
+            return { ...entry, subagents: nextSubagents };
+          });
+          if (!messageChanged) return message;
+          changed = true;
+          return { ...message, process: { ...process, entries } };
+        });
+        return changed ? nextMessages : messages;
+      });
+    }),
 
   removeLastAssistantProcessEntries: (entryIds, sessionId) =>
     set((s) => {

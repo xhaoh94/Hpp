@@ -178,6 +178,17 @@ describe("buildReviewDiff", () => {
     expect(files.map((file) => file.displayFile)).toEqual(["b.ts"]);
   });
 
+  it("keeps a written source file without a patch so the dialog can explain it", () => {
+    const files = buildReviewDiff([
+      { file: "src/new.ts", action: "written", additions: 0, deletions: 0, status: "modified" },
+      { file: "report.pdf", action: "written", additions: 0, deletions: 0, status: "modified" },
+      { file: "src/read.ts", action: "read" },
+    ]);
+    expect(files.map((file) => file.displayFile)).toEqual(["src/new.ts"]);
+    expect(files[0].hasPatch).toBe(false);
+    expect(files[0].status).toBe("modified");
+  });
+
   it("keeps unsupported file-level metadata so the UI can explain why undo is disabled", () => {
     const files = buildReviewDiff([
       {

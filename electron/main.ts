@@ -27,6 +27,9 @@ import {
 import { AppShutdownCoordinator } from "./app-shutdown";
 import { detectDesktopEnvironment, getLinuxChromiumSwitches } from "./linux-desktop";
 import { resolveDevDataDir, ensureSharedDataDirLink, resolveDevUserDataDir, resolvePackagedDataDir } from "./utils/user-data-dir";
+import { getHppDataDir } from "./utils/hpp-data-dir";
+import { getWindowsSystemRoot } from "./utils/windows-paths";
+import { applyLaunchAtLogin } from "./utils/launch-at-login";
 import { getDefaultCloseToTray, resolveCloseToTraySetting } from "../shared/desktop-platform";
 import { createLocalMediaServer, type LocalMediaServer } from "./local-media-server";
 import {
@@ -98,7 +101,7 @@ if (is.dev) {
 // 一致），避免同一个目录在不同进程里解析成两个位置。dev 下 userData 已经换
 // 成 <userData>/dev，这里自然指向 dev 的 hpp-data（链接到正式版那份）。
 if (!String(process.env.HPP_DATA_DIR || "").trim()) {
-  process.env.HPP_DATA_DIR = join(app.getPath("userData"), "hpp-data");
+  process.env.HPP_DATA_DIR = getHppDataDir();
 }
 // 供子进程（如 Claude SDK worker）上报客户端版本，避免硬编码。
 if (!String(process.env.HPP_APP_VERSION || "").trim()) {
@@ -155,12 +158,17 @@ function getIconPath() {
   return found || candidates[0];
 }
 
-async function loadCloseToTraySetting() {
+async function loadAppBehaviorSettings() {
   try {
-    const settingsPath = join(app.getPath("userData"), "hpp-data", "settings.json");
+    const settingsPath = join(getHppDataDir(), "settings.json");
     const content = await readFile(settingsPath, "utf-8");
     const settings = JSON.parse(content) as {
-      general?: { closeToTray?: unknown; closeToTrayExplicit?: unknown; theme?: unknown };
+      general?: {
+        closeToTray?: unknown;
+        closeToTrayExplicit?: unknown;
+        theme?: unknown;
+        launchAtLogin?: unknown;
+      };
     };
     closeToTray = resolveCloseToTraySetting(
       process.platform,
@@ -171,10 +179,13 @@ async function loadCloseToTraySetting() {
       ? settings.general.theme
       : "dark";
     nativeTheme.themeSource = windowTheme;
+    // 默认关：没有显式 true 就确保系统登录项不存在，避免旧版本残留。
+    applyLaunchAtLogin(settings.general?.launchAtLogin === true);
   } catch {
     closeToTray = DEFAULT_CLOSE_TO_TRAY;
     windowTheme = "dark";
     nativeTheme.themeSource = windowTheme;
+    applyLaunchAtLogin(false);
   }
 }
 
@@ -554,13 +565,13 @@ if (singleInstanceLock) {
       error: app.isPackaged ? undefined : "自动更新仅在打包后的应用中可用。",
     });
 
-    await loadCloseToTraySetting();
+    await loadAppBehaviorSettings();
     // 模型上下文窗口目录：内置快照同步读起来，在线刷新放后台（每天最多一次），
     // 失败只是继续用旧数据，绝不阻塞启动。
     void initializeModelContextCatalog().catch((error) => {
       console.warn("[Hpp] model context catalog unavailable:", error?.message || error);
     });
-    void loadGlobalQuickAskFromSettings(join(app.getPath("userData"), "hpp-data", "settings.json")).then((result) => {
+    void loadGlobalQuickAskFromSettings(join(getHppDataDir(), "settings.json")).then((result) => {
       if (!result.ok) console.warn("[Hpp] global quick ask shortcut unavailable:", result.error);
     });
     await remoteAccessServer.initialize(() => mainWindow);
@@ -632,6 +643,8 @@ ipcMain.handle("app:setCloseToTray", (_event, enabled: boolean) => {
   closeToTray = enabled;
   return { success: true };
 });
+ipcMain.handle("app:setLaunchAtLogin", (_event, enabled: boolean) =>
+  applyLaunchAtLogin(enabled === true));
 ipcMain.handle("app:setTheme", (_event, theme: unknown) => {
   windowTheme = theme === "system" || theme === "light" ? theme : "dark";
   nativeTheme.themeSource = windowTheme;
@@ -658,7 +671,7 @@ ipcMain.handle("clipboard:writeFile", async (_event, filePath: string) => {
     return { success: true, mode: "path" as const };
   }
   const powershell = join(
-    process.env.SystemRoot || "C:/Windows",
+    getWindowsSystemRoot(),
     "System32",
     "WindowsPowerShell",
     "v1.0",

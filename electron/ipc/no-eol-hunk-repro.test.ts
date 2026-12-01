@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ReviewBaselineStore } from "../plugin-runtime/baseline-store";
+import { ToolFileDiffFallback } from "../plugin-runtime/turn-file-diff";
 import { ReviewUndoService } from "./rebuild-file";
-import { TurnFileDiffTracker } from "../plugin-runtime/turn-file-diff";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -21,23 +22,30 @@ const createRepo = () => {
 const createService = () => {
   const root = mkdtempSync(join(tmpdir(), "hpp-noeol-state-"));
   tempDirs.push(root);
-  return new ReviewUndoService({ stateRoot: join(root, "state"), backupRoot: join(root, "backups") });
+  const store = new ReviewBaselineStore(join(root, "baselines"));
+  return {
+    store,
+    service: new ReviewUndoService({
+      stateRoot: join(root, "state"),
+      backupRoot: join(root, "backups"),
+      baselines: store,
+    }),
+  };
 };
 const read = (file: string) => readFileSync(file, "utf8");
 
 describe("no-EOL file partial undo (user test.txt scenario)", () => {
-  it("undoes a hunk of a no-trailing-newline file with stacked cumulative patches", async () => {
+  it("undoes a hunk of a no-trailing-newline file with stacked snapshots", async () => {
     const dir = createRepo();
-    const service = createService();
+    const { store, service } = createService();
     const file = join(dir, "test.txt");
     const base = Array.from({ length: 20 }, (_, i) => `第${String(i + 1).padStart(2, "0")}行：原始内容${i + 1}`).join("\n");
     writeFileSync(file, base, "utf8"); // 无结尾换行
     execFileSync("git", ["add", "--all"], { cwd: dir });
     execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base"], { cwd: dir });
 
-    const tracker = new TurnFileDiffTracker();
-    tracker.capture(dir, "test.txt");
-    const patches: string[] = [];
+    const fallback = new ToolFileDiffFallback(store);
+    fallback.onToolStart(dir, { toolKind: "write_file", filePath: "test.txt" });
     const current = base.split("\n");
     // 模拟用户的多轮修改：前面区域 + 末尾区域（末尾即 no-EOL 标记所在行）
     const rounds: Array<[number, string]> = [
@@ -48,16 +56,22 @@ describe("no-EOL file partial undo (user test.txt scenario)", () => {
     for (const [idx, value] of rounds) {
       current[idx] = value;
       writeFileSync(file, current.join("\n"), "utf8");
-      const computed = tracker.resolve(dir, "test.txt");
-      expect(computed).not.toBeNull();
-      if (!computed) return;
-      patches.push(computed.patch);
+      expect(fallback.resolve(dir, { toolKind: "write_file", filePath: "test.txt" })).not.toBeNull();
     }
+    const computed = fallback.resolve(dir, { toolKind: "write_file", filePath: "test.txt" });
+    expect(computed).not.toBeNull();
+    if (!computed) return;
+    expect(computed.baselineRef).toBeTruthy();
 
     const prep = await service.prepare({
       reviewId: "msg-1",
       projectPath: dir,
-      files: [{ file: "test.txt", patches, status: "modified" }],
+      files: [{
+        file: "test.txt",
+        patches: [computed.patch],
+        status: "modified",
+        ...(computed.baselineRef ? { baselineRef: computed.baselineRef } : {}),
+      }],
     });
     expect(prep.success).toBe(true);
     if (!prep.success) return;

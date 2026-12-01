@@ -5,6 +5,7 @@ import { networkInterfaces, hostname } from "os";
 import { access, mkdir, readFile, rename, rm, writeFile } from "fs/promises";
 import { extname, join, resolve, sep } from "path";
 import QRCode from "qrcode";
+import { getHppDataDir } from "../utils/hpp-data-dir";
 import { WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
 import {
@@ -220,7 +221,7 @@ class RemoteAccessServer {
   private lastNotifiedClientCount = -1;
 
   private get configPath() {
-    return join(app.getPath("userData"), "hpp-data", "remote-access.json");
+    return join(getHppDataDir(), "remote-access.json");
   }
 
   async initialize(getWindow: () => BrowserWindow | null) {
@@ -266,7 +267,7 @@ class RemoteAccessServer {
 
   private async saveConfig() {
     if (!this.config) return;
-    const directory = join(app.getPath("userData"), "hpp-data");
+    const directory = getHppDataDir();
     const tempPath = `${this.configPath}.tmp`;
     await mkdir(directory, { recursive: true });
     await writeFile(tempPath, JSON.stringify(this.config, null, 2), "utf8");

@@ -2067,7 +2067,7 @@ describe("SessionCommandCoordinator", () => {
     expect(useChatStore.getState().messages.length).toBe(countBefore);
   });
 
-  it("rejects thinking levels not supported by the current model", async () => {
+  it("rejects thinking levels that the model does not declare", async () => {
     useChatStore.setState({
       currentModel: {
         id: "claude-test",
@@ -2078,7 +2078,8 @@ describe("SessionCommandCoordinator", () => {
       },
     });
 
-    await expect(SessionCommandCoordinator.setThinking("session-one", "minimal"))
+    // 只拦真正未声明的档位；minimal 那类 Hpp 档位由后端映射到 SDK 实际支持的一档。
+    await expect(SessionCommandCoordinator.setThinking("session-one", "turbo"))
       .rejects.toThrow("UNSUPPORTED_THINKING_LEVEL");
     expect(electronAPI.agentSetThinkingLevel).not.toHaveBeenCalled();
   });
@@ -2295,6 +2296,8 @@ describe("SessionCommandCoordinator", () => {
       supportedThinkingLevels: ["off", "low", "medium", "high"],
     };
     saveSessionThinking("session-one", "minimal");
+    // 选择失效时不会自动换模型，这里让会话仍选中新目录里的同一个模型。
+    saveSessionModel("session-one", reloadedModel);
     electronAPI.agentReloadConfig.mockResolvedValueOnce({
       success: true,
       models: [reloadedModel],

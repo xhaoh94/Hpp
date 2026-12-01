@@ -3103,6 +3103,12 @@
   justify-content: center;
 }
 
+.agent-config-checkin-now.done {
+  border-color: color-mix(in srgb, var(--accent-color) 55%, var(--border-color));
+  color: var(--accent-color);
+  opacity: 1;
+}
+
 .agent-config-checkin-popover-row {
   display: flex;
   align-items: center;

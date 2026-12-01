@@ -213,3 +213,14 @@ describe("remote bridge output detail level propagation", () => {
     expect(commands).toContain("normalizeOutputDetailLevel(settings?.general?.outputDetailLevel)");
   });
 });
+
+describe("launch at login setting", () => {
+  it("offers a default-off launch at login toggle in app behavior", () => {
+    const source = readWorkspaceFile("src/components/sidebar/SettingsView.tsx");
+    expect(source).toContain("launchAtLogin");
+    expect(source).toContain("开机时自动启动");
+    expect(source).toContain("setLaunchAtLogin(enabled)");
+    // 只有显式 true 才算开启，缺省/损坏值一律按关闭处理。
+    expect(source).toContain("launchAtLogin: general.launchAtLogin === true");
+  });
+});

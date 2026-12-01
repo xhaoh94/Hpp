@@ -9,6 +9,15 @@ import type { AgentProcessStep } from "../../../src/stores/chat-store";
 import { AgentEventBuffer } from "../../plugin-runtime/agent-event-buffer";
 import { normalizeToolEvent } from "../../plugin-runtime/process-events";
 import {
+  buildNativeSubagentEvent,
+  formatSubagentModel,
+  humanizeSubagentLabel,
+  isTerminalNativeSubagentStatus,
+  normalizeNativeSubagentStatus,
+  type NativeSubagentSnapshot,
+  type NativeSubagentUsage,
+} from "../../plugin-runtime/subagent-events";
+import {
   CODEBUDDY_PACKAGE,
   buildCodebuddyInvocation,
   canPassComplexArgs,
@@ -231,6 +240,13 @@ export class CodebuddyAgent {
   /** Plan 模式下 TaskCreate/TaskUpdate 构建的步骤（CLI 自己规划，Hpp 负责展示）。 */
   private planSteps: AgentProcessStep[] = [];
   private taskToolIds = new Map<string, string>();
+  /** CodeBuddy 原生 Agent 工具的子任务快照（tool_use_id → snapshot）。 */
+  private subagentSnapshots = new Map<string, NativeSubagentSnapshot>();
+  private subagentToolCallIdByTaskId = new Map<string, string>();
+  /** Agent 工具的 tool_use id；用于过滤子 Agent 内部输出、识别 task 事件。 */
+  private subagentToolUseIds = new Set<string>();
+  /** 后台子任务全部结束后，等待 CLI 自动回合的兼容计时器。 */
+  private backgroundSettleTimer: ReturnType<typeof setTimeout> | null = null;
   /** 本轮是否在 Plan 模式（ExitPlanMode 后要主动收尾）。 */
   private planModeActive = false;
   private stderrTail = "";
@@ -528,6 +544,7 @@ export class CodebuddyAgent {
     this.resultSeen = false;
     this.pendingGuidance = 0;
     this.clearGuidanceTimeout();
+    this.clearBackgroundSettleTimer();
     this.planSteps = [];
     this.taskToolIds.clear();
     this.planModeActive = false;
@@ -535,6 +552,15 @@ export class CodebuddyAgent {
     this.toolNames.clear();
     this.startedTools.clear();
     this.finishedTools.clear();
+    // 保留还在跑的后台子任务；只清上一轮的前台子任务。
+    for (const [toolCallId, snapshot] of this.subagentSnapshots) {
+      if (snapshot.background !== true) this.subagentSnapshots.delete(toolCallId);
+    }
+    for (const [taskId, toolCallId] of this.subagentToolCallIdByTaskId) {
+      if (!this.subagentSnapshots.has(toolCallId)) this.subagentToolCallIdByTaskId.delete(taskId);
+    }
+    this.subagentToolUseIds.clear();
+    for (const toolCallId of this.subagentSnapshots.keys()) this.subagentToolUseIds.add(toolCallId);
     this.compactId = null;
     this.compactBoundarySeen = false;
     this.compactError = null;
@@ -808,6 +834,12 @@ export class CodebuddyAgent {
       this.handleCompactBoundary(event);
       return;
     }
+    // CodeBuddy 的 Agent 工具也会发 task_started/task_updated/task_progress/
+    // task_notification；不接这一段，子 Agent 只会显示成一张普通工具卡片。
+    if (["task_started", "task_updated", "task_progress", "task_notification"].includes(subtype || "")) {
+      this.handleSubagentTaskEvent(event);
+      return;
+    }
     if (subtype === "error") {
       this.emit({
         type: "process_event",
@@ -914,8 +946,196 @@ export class CodebuddyAgent {
   /** 引导追加的新一轮响应到来时，重新开一个气泡（上一轮 result 已经收过 stream_end）。 */
   private ensureMidTurnStreamStart(): void {
     if (!this.resultSeen) return;
+    this.clearBackgroundSettleTimer();
     this.resultSeen = false;
     this.emit({ type: "stream_start", role: "assistant" });
+  }
+
+  /** CodeBuddy 的 Agent 工具（新版可能叫 Task）。 */
+  private isSubagentToolName(toolName: string): boolean {
+    return ["agent", "task", "delegate_task"].includes(toolName.trim().toLowerCase());
+  }
+
+  private recordSubagentToolUse(
+    toolCallId: string,
+    _toolName: string,
+    input: Record<string, unknown>,
+  ): void {
+    this.subagentToolUseIds.add(toolCallId);
+    const background = input.run_in_background === true
+      || input.runInBackground === true
+      || input.background === true;
+    const agentType = optionalString(input.subagent_type)
+      || optionalString(input.subagentType)
+      || optionalString(input.agent_type)
+      || "Agent";
+    const description = optionalString(input.description);
+    const prompt = optionalString(input.prompt) || optionalString(input.task);
+    const snapshot: NativeSubagentSnapshot = {
+      toolCallId,
+      subagentId: `codebuddy-subagent-${toolCallId}`,
+      label: humanizeSubagentLabel(agentType),
+      status: "running",
+      action: "spawnAgent",
+      ...(description ? { detail: description, title: description } : {}),
+      ...(prompt ? { prompt } : {}),
+      startedAt: Date.now(),
+      background,
+    };
+    this.subagentSnapshots.set(toolCallId, snapshot);
+    this.emit(buildNativeSubagentEvent(snapshot, "codebuddy"));
+  }
+
+  private finishSubagentToolUse(toolCallId: string, block: UnknownRecord): void {
+    const previous = this.subagentSnapshots.get(toolCallId);
+    if (!previous || isTerminalNativeSubagentStatus(previous.status)) return;
+    const message = this.formatSubagentResult(block.content);
+    if (previous.background === true && block.is_error !== true) {
+      // 后台 Agent 的 tool_result 只是「已在后台启动」的回执，不代表任务完成；
+      // 终态等 task_notification，否则会在子任务还在跑时关掉 CLI。
+      if (message) this.updateSubagentSnapshot(toolCallId, { message });
+      return;
+    }
+    this.updateSubagentSnapshot(toolCallId, {
+      status: block.is_error === true ? "error" : "completed",
+      ...(message ? { message } : {}),
+    }, Date.now());
+  }
+
+  private formatSubagentResult(value: unknown): string | undefined {
+    if (typeof value === "string") return value.trim() ? truncate(value) : undefined;
+    if (Array.isArray(value)) {
+      const text = value.flatMap((item) => {
+        const record = asRecord(item);
+        return record.type === "text" && typeof record.text === "string" ? [record.text] : [];
+      }).join("");
+      return text.trim() ? truncate(text) : undefined;
+    }
+    if (value && typeof value === "object") {
+      const record = asRecord(value);
+      const text = optionalString(record.text) || optionalString(record.content) || optionalString(record.summary);
+      return text ? truncate(text) : undefined;
+    }
+    return undefined;
+  }
+
+  private updateSubagentSnapshot(
+    toolCallId: string,
+    patch: Partial<NativeSubagentSnapshot>,
+    completedAt?: number,
+  ): void {
+    const previous = this.subagentSnapshots.get(toolCallId);
+    if (!previous) return;
+    const next = { ...previous, ...patch };
+    this.subagentSnapshots.set(toolCallId, next);
+    this.emit(buildNativeSubagentEvent(next, "codebuddy", completedAt));
+  }
+
+  private getSubagentTaskUsage(event: UnknownRecord): NativeSubagentUsage | undefined {
+    const usage = asRecord(event.usage);
+    const totalTokens = Number(usage.total_tokens ?? usage.totalTokens) || 0;
+    const toolUses = Number(usage.tool_uses ?? usage.totalToolUseCount) || 0;
+    const durationMs = Number(usage.duration_ms ?? usage.durationMs) || 0;
+    if (totalTokens <= 0 && toolUses <= 0 && durationMs <= 0) return undefined;
+    return {
+      ...(totalTokens > 0 ? { totalTokens } : {}),
+      ...(toolUses > 0 ? { turns: toolUses } : {}),
+    };
+  }
+
+  /** 处理 CodeBuddy 的 task_started / task_updated / task_progress / task_notification。 */
+  private handleSubagentTaskEvent(event: UnknownRecord): void {
+    const subtype = optionalString(event.subtype) || "";
+    const taskId = optionalString(event.task_id) || optionalString(event.taskId);
+    const toolUseId = optionalString(event.tool_use_id) || optionalString(event.toolUseId);
+    const taskType = String(event.task_type || event.taskType || "").trim().toLowerCase();
+    // task_* 也覆盖后台 Bash；只接 Agent 子任务。
+    if (taskType && !["agent", "task", "local_agent", "delegate_task"].includes(taskType)) return;
+    let toolCallId = toolUseId
+      || (taskId ? this.subagentToolCallIdByTaskId.get(taskId) : undefined)
+      || "";
+    if (!toolCallId && taskId) toolCallId = `codebuddy-task-${taskId}`;
+    if (!toolCallId) return;
+    if (taskId) this.subagentToolCallIdByTaskId.set(taskId, toolCallId);
+
+    let previous = this.subagentSnapshots.get(toolCallId);
+    if (!previous && subtype === "task_started") {
+      const description = optionalString(event.description);
+      previous = {
+        toolCallId,
+        // 子任务 id 保持稳定在 toolCallId 上；真实 taskId 另存。
+        // 直接改 subagentId 会在渲染层留下旧 id 的 running 占位项，
+        // terminal 更新只能命中新 id，胶囊永远不消失。
+        subagentId: `codebuddy-subagent-${toolCallId}`,
+        ...(taskId ? { taskId } : {}),
+        label: humanizeSubagentLabel(taskType || "Agent"),
+        status: "running",
+        action: "spawnAgent",
+        ...(description ? { detail: description, title: description } : {}),
+        startedAt: Date.now(),
+        background: event.is_backgrounded === true || event.isBackgrounded === true,
+      };
+      this.subagentSnapshots.set(toolCallId, previous);
+      this.emit(buildNativeSubagentEvent(previous, "codebuddy"));
+      return;
+    }
+    if (!previous) return;
+    if (taskId && previous.taskId !== taskId) {
+      previous = { ...previous, taskId };
+      this.subagentSnapshots.set(toolCallId, previous);
+    }
+
+    const rawStatus = subtype === "task_updated"
+      ? optionalString(asRecord(event.patch).status) || optionalString(event.status)
+      : optionalString(event.status);
+    const status = subtype === "task_started"
+      ? "running"
+      : normalizeNativeSubagentStatus(rawStatus)
+        || (subtype === "task_notification" ? "completed" : undefined);
+    const usage = this.getSubagentTaskUsage(event);
+    const message = optionalString(event.summary)
+      || (subtype === "task_progress" ? optionalString(event.last_tool_name) : undefined);
+    const next: NativeSubagentSnapshot = {
+      ...previous,
+      ...(status ? { status } : {}),
+      ...(message ? { message } : {}),
+      ...(usage ? { usage } : {}),
+      ...(event.is_backgrounded === true || event.isBackgrounded === true ? { background: true } : {}),
+    };
+    this.subagentSnapshots.set(toolCallId, next);
+    this.emit(buildNativeSubagentEvent(
+      next,
+      "codebuddy",
+      isTerminalNativeSubagentStatus(next.status) ? Date.now() : undefined,
+    ));
+    if (isTerminalNativeSubagentStatus(next.status)) this.scheduleCloseAfterBackground();
+  }
+
+  private hasRunningBackgroundSubagents(): boolean {
+    return [...this.subagentSnapshots.values()].some((snapshot) => (
+      snapshot.background === true && !isTerminalNativeSubagentStatus(snapshot.status)
+    ));
+  }
+
+  /**
+   * 主回合 result 后如果还有后台子任务，先不要关 stdin：CLI 会在子任务完成时
+   * 注入通知并自动拉起后续回合。为了避免 CLI 不自动回合时进程挂起，留 2s 兜底。
+   */
+  private scheduleCloseAfterBackground(): void {
+    if (!this.resultSeen || this.hasRunningBackgroundSubagents()) return;
+    this.clearBackgroundSettleTimer();
+    this.backgroundSettleTimer = setTimeout(() => {
+      this.backgroundSettleTimer = null;
+      if (!this.turnActive || this.hasRunningBackgroundSubagents()) return;
+      this.closeStdin();
+    }, 2_000);
+    this.backgroundSettleTimer.unref?.();
+  }
+
+  private clearBackgroundSettleTimer(): void {
+    if (!this.backgroundSettleTimer) return;
+    clearTimeout(this.backgroundSettleTimer);
+    this.backgroundSettleTimer = null;
   }
 
   /** 把 CLI 的 TaskCreate/TaskUpdate 工具转成 Hpp 的原生计划步骤。 */
@@ -971,9 +1191,11 @@ export class CodebuddyAgent {
   }
 
   private handleAssistantMessage(event: UnknownRecord): void {
-    this.ensureMidTurnStreamStart();
     const message = asRecord(event.message);
     const parentToolCallId = optionalString(event.parent_tool_use_id);
+    // 子 Agent 的内部输出不能混进父会话正文；它的状态由 task_* 事件维护。
+    if (parentToolCallId && this.subagentToolUseIds.has(parentToolCallId)) return;
+    this.ensureMidTurnStreamStart();
     for (const rawBlock of asArray(message.content)) {
       const block = asRecord(rawBlock);
       const blockType = optionalString(block.type);
@@ -1005,6 +1227,11 @@ export class CodebuddyAgent {
         this.toolNames.set(toolCallId, toolName);
         if (this.startedTools.has(toolCallId)) continue;
         this.startedTools.add(toolCallId);
+        // CodeBuddy 原生 Agent 工具：转成子 Agent 卡片，不再当普通工具。
+        if (this.isSubagentToolName(toolName)) {
+          this.recordSubagentToolUse(toolCallId, toolName, asRecord(block.input));
+          continue;
+        }
         // Plan 模式下 CLI 用 TaskCreate/TaskUpdate 表达计划步骤。它们转成
         // plan_update，不显示成普通工具卡片（与 WorkBuddy 桌面端一致）。
         if (this.handleTaskTool(toolCallId, toolName, asRecord(block.input))) continue;
@@ -1035,6 +1262,11 @@ export class CodebuddyAgent {
       const toolCallId = optionalString(block.tool_use_id);
       if (!toolCallId || this.finishedTools.has(toolCallId)) continue;
       this.finishedTools.add(toolCallId);
+      // Agent 工具的 tool_result 是子 Agent 的终态，不是普通工具结果。
+      if (this.subagentToolUseIds.has(toolCallId)) {
+        this.finishSubagentToolUse(toolCallId, block);
+        continue;
+      }
       // Task 工具已转成 plan_update，不要再发一条孤立的 tool_end。
       if (this.taskToolIds.has(toolCallId)) continue;
       this.emit(normalizeToolEvent("tool_end", {
@@ -1099,6 +1331,16 @@ export class CodebuddyAgent {
       return;
     }
     // 没有等待中的引导：关闭 stdin 让 CLI 退出，由 close 统一收尾。
+    // 但如果还有后台子任务，先保持进程：CLI 完成时会注入通知并自动继续。
+    if (this.hasRunningBackgroundSubagents()) {
+      this.emit({ type: "stream_end" });
+      this.streamedText = false;
+      this.thinkingOpen = false;
+      this.thinkingStreamed = false;
+      this.usageReported = false;
+      this.contextReported = false;
+      return;
+    }
     this.closeStdin();
   }
 
@@ -1242,6 +1484,7 @@ export class CodebuddyAgent {
     this.turnRevision += 1;
     this.turnActive = false;
     this.proc = null;
+    this.clearBackgroundSettleTimer();
     this.clearGuidanceTimeout();
     this.emit({ type: "stream_end" });
     this.emit({ type: "agent_end" });

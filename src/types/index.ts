@@ -371,6 +371,7 @@ export interface ElectronAPI {
   installAppUpdate: () => Promise<AppUpdateResult>;
   getCloseToTray: () => Promise<boolean>;
   setCloseToTray: (enabled: boolean) => Promise<{ success: boolean }>;
+  setLaunchAtLogin: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
   setAppTheme: (theme: "system" | "light" | "dark") => Promise<{ success: boolean }>;
   showNotification: (options: { title?: string; body?: string }) => Promise<{ success: boolean; error?: string }>;
 
@@ -617,7 +618,7 @@ export interface ElectronAPI {
   agentGetModels: (sessionId?: string, agentId?: string) => Promise<AgentModel[]>;
   agentListActions: (sessionId?: string, options?: AgentActionListOptions) => Promise<AgentActionCatalogEntry[]>;
   agentSetModel: (provider: string, modelId: string, sessionId?: string) => Promise<{ success: boolean; error?: string }>;
-  agentSetThinkingLevel: (level: string, sessionId?: string) => Promise<{ success: boolean }>;
+  agentSetThinkingLevel: (level: string, sessionId?: string) => Promise<{ success: boolean; error?: string }>;
   /** 手动触发一次上下文压缩；由各 Agent 自己的压缩流程完成。 */
   agentCompactSession: (sessionId?: string) => Promise<{ success: boolean; error?: string }>;
   agentSendUIResponse: (response: AgentUIResponse) => Promise<{

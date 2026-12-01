@@ -2,11 +2,15 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+// 与 shared/text-limits.ts 的 MAX_SLUG_LENGTH 保持一致。
+// 本文件是原样拷贝到 out/main 的 worker，运行时拿不到 shared/，不能 import。
+const MAX_SLUG_LENGTH = 80;
+
 const taskIdPattern = /^(?:sa|w)_[a-z0-9]+(?:-r\d+)?$/;
 
 /** 独立记录使不同任务的更新互不覆盖。只按本会话的任务 ID 查盘。 */
 export function createSubagentStorage(root, sessionKey) {
-  const segment = String(sessionKey || "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80);
+  const segment = String(sessionKey || "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, MAX_SLUG_LENGTH);
   const directory = root && join(root, !segment || /^\.+$/.test(segment) ? "default" : segment);
   const pathFor = (id, suffix) => directory && taskIdPattern.test(id) ? join(directory, id + suffix) : "";
 

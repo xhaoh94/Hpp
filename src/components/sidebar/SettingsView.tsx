@@ -15,6 +15,7 @@ import {
   ListFilter,
   Minimize2,
   Palette,
+  Power,
   RotateCcw,
   RefreshCw,
   Settings,
@@ -66,6 +67,7 @@ interface GeneralSettings {
   imageRetentionHours: number;
   planModeEnabled: boolean;
   closeToTray: boolean;
+  launchAtLogin: boolean;
   theme: AppTheme;
   expandThinkingWhileRunning: boolean;
   outputDetailLevel: OutputDetailLevel;
@@ -135,6 +137,7 @@ function normalizeGeneral(value: unknown): GeneralSettings {
       general.closeToTray,
       general.closeToTrayExplicit === true,
     ),
+    launchAtLogin: general.launchAtLogin === true,
     theme: normalizeAppTheme(general.theme),
     expandThinkingWhileRunning: general.expandThinkingWhileRunning === true,
     outputDetailLevel: normalizeOutputDetailLevel(general.outputDetailLevel),
@@ -182,6 +185,7 @@ export function SettingsView() {
   const [planModeEnabled, setPlanModeEnabled] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const [closeToTray, setCloseToTray] = useState(DEFAULT_CLOSE_TO_TRAY);
+  const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [theme, setTheme] = useState<AppTheme>("dark");
   const [expandThinkingWhileRunning, setExpandThinkingWhileRunning] = useState(false);
   const [outputDetailLevel, setOutputDetailLevel] = useState<OutputDetailLevel>(DEFAULT_OUTPUT_DETAIL_LEVEL);
@@ -218,6 +222,7 @@ export function SettingsView() {
         setTempImagePath(general.tempImagePath);
         setPlanModeEnabled(general.planModeEnabled);
         setCloseToTray(general.closeToTray);
+        setLaunchAtLogin(general.launchAtLogin);
         setTheme(general.theme);
         setExpandThinkingWhileRunning(general.expandThinkingWhileRunning);
         setOutputDetailLevel(general.outputDetailLevel);
@@ -353,6 +358,7 @@ export function SettingsView() {
       imageRetentionHours: IMAGE_RETENTION_HOURS,
       planModeEnabled,
       closeToTray,
+      launchAtLogin,
       theme,
       expandThinkingWhileRunning,
       outputDetailLevel,
@@ -368,7 +374,7 @@ export function SettingsView() {
     };
 
     return window.electronAPI.saveData("settings", nextSettings);
-  }, [shortcuts, filters, tempImagePath, planModeEnabled, closeToTray, theme, expandThinkingWhileRunning, outputDetailLevel]);
+  }, [shortcuts, filters, tempImagePath, planModeEnabled, closeToTray, launchAtLogin, theme, expandThinkingWhileRunning, outputDetailLevel]);
 
   const saveShortcuts = (s: ShortcutConfig) => {
     setShortcuts(s);
@@ -391,11 +397,35 @@ export function SettingsView() {
       planModeEnabled,
       closeToTray: enabled,
       closeToTrayExplicit: true,
+      launchAtLogin,
       theme,
       expandThinkingWhileRunning,
       outputDetailLevel,
     });
     void window.electronAPI.setCloseToTray(enabled);
+  };
+
+  const updateLaunchAtLogin = (enabled: boolean) => {
+    setLaunchAtLogin(enabled);
+    void saveSettings(shortcuts, filters, {
+      tempImagePath,
+      imageRetentionHours: IMAGE_RETENTION_HOURS,
+      planModeEnabled,
+      closeToTray,
+      launchAtLogin: enabled,
+      theme,
+      expandThinkingWhileRunning,
+      outputDetailLevel,
+    });
+    void window.electronAPI.setLaunchAtLogin(enabled).then((result) => {
+      if (result.success) return;
+      // 系统登录项写入失败时回滚 UI，避免显示“已开启”但实际没生效。
+      setLaunchAtLogin(!enabled);
+      showFloatingToastMessage(
+        `开机启动设置失败：${result.error || "未知错误"}`,
+        "error",
+      );
+    });
   };
 
   const updateTheme = (nextTheme: AppTheme) => {
@@ -407,6 +437,7 @@ export function SettingsView() {
       imageRetentionHours: IMAGE_RETENTION_HOURS,
       planModeEnabled,
       closeToTray,
+      launchAtLogin,
       theme: nextTheme,
       expandThinkingWhileRunning,
       outputDetailLevel,
@@ -420,6 +451,7 @@ export function SettingsView() {
       imageRetentionHours: IMAGE_RETENTION_HOURS,
       planModeEnabled,
       closeToTray,
+      launchAtLogin,
       theme,
       expandThinkingWhileRunning: enabled,
       outputDetailLevel,
@@ -437,6 +469,7 @@ export function SettingsView() {
       imageRetentionHours: IMAGE_RETENTION_HOURS,
       planModeEnabled,
       closeToTray,
+      launchAtLogin,
       theme,
       expandThinkingWhileRunning,
       outputDetailLevel: normalized,
@@ -454,6 +487,7 @@ export function SettingsView() {
       imageRetentionHours: IMAGE_RETENTION_HOURS,
       planModeEnabled,
       closeToTray,
+      launchAtLogin,
       theme,
       expandThinkingWhileRunning,
       outputDetailLevel,
@@ -903,6 +937,19 @@ export function SettingsView() {
                         checked={closeToTray}
                         onChange={(event) => updateCloseToTray(event.target.checked)}
                         aria-label="关闭时最小化到托盘"
+                      />
+                    </label>
+                    <label className="settings-general-row settings-general-row-with-icon settings-general-toggle">
+                      <span className="settings-general-row-icon"><Power size={16} /></span>
+                      <span className="settings-general-row-main">
+                        <strong>开机时自动启动</strong>
+                        <span>登录系统后自动启动 Hpp；默认关闭</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={launchAtLogin}
+                        onChange={(event) => updateLaunchAtLogin(event.target.checked)}
+                        aria-label="开机时自动启动"
                       />
                     </label>
                     <label className="settings-general-row settings-general-row-with-icon settings-general-toggle">

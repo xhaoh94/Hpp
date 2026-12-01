@@ -2,6 +2,10 @@ import { createRequire } from "node:module";
 
 // 每个终端独享一个进程。ConPTY 的线程和管道随进程退出释放，标准输出也不会进入 Pi 的 RPC 通道。
 const require = createRequire(import.meta.url);
+/** 默认 PTY 尺寸，与 codebuddy/config.mjs 的 PTY_COLS/PTY_ROWS 保持一致。 */
+const PTY_COLS = 120;
+const PTY_ROWS = 40;
+
 const exitNow = () => process.exit(0);
 let terminal;
 let ending = false;
@@ -46,7 +50,7 @@ process.on("message", (message) => {
   try {
     if (message.type === "start" && !terminal) {
       terminal = require("@lydell/node-pty").spawn(message.shell, message.args, {
-        cwd: message.cwd, env: message.env, cols: 120, rows: 40, name: "xterm-256color",
+        cwd: message.cwd, env: message.env, cols: PTY_COLS, rows: PTY_ROWS, name: "xterm-256color",
       });
       terminal.onData((text) => {
         if (ending) return;

@@ -473,6 +473,7 @@ export function CodeReviewDialog({
       patches: file.patches,
       status: file.status,
       statusExplicit: file.statusExplicit === true,
+      ...(file.baselineRef ? { baselineRef: file.baselineRef } : {}),
     })),
     [sourceFiles],
   );

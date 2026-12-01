@@ -25,6 +25,11 @@ import { FileContextMenu, type FileContextMenuState } from "./FileContextMenu";
 import { splitMarkdownChunks } from "./markdown-chunks";
 import "./MarkdownRenderer.css";
 
+/** 反馈时长：成功短暂闪一下；错误留更久，方便看清原因。 */
+const COPY_FEEDBACK_MS = 1_500;
+const RUN_DONE_FEEDBACK_MS = 1_500;
+const RUN_ERROR_FEEDBACK_MS = 2_500;
+
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
 
@@ -32,7 +37,7 @@ function CopyButton({ text }: { text: string }) {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
     } catch {
       // fallback
       const ta = document.createElement("textarea");
@@ -42,7 +47,7 @@ function CopyButton({ text }: { text: string }) {
       document.execCommand("copy");
       document.body.removeChild(ta);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
     }
   }, [text]);
 
@@ -96,16 +101,16 @@ function RunButton({ text, language }: { text: string; language: string }) {
       const result = await window.electronAPI.runHtmlPreview({ code: text, language });
       if (result?.success) {
         setState("done");
-        timerRef.current = setTimeout(() => setState("idle"), 1500);
+        timerRef.current = setTimeout(() => setState("idle"), RUN_DONE_FEEDBACK_MS);
       } else {
         setError(result?.error || "运行失败");
         setState("error");
-        timerRef.current = setTimeout(() => setState("idle"), 2500);
+        timerRef.current = setTimeout(() => setState("idle"), RUN_ERROR_FEEDBACK_MS);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setState("error");
-      timerRef.current = setTimeout(() => setState("idle"), 2500);
+      timerRef.current = setTimeout(() => setState("idle"), RUN_ERROR_FEEDBACK_MS);
     }
   }, [text, language]);
 

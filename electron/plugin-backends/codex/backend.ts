@@ -3,7 +3,9 @@ import { StringDecoder } from "string_decoder";
 import { AgentEventBuffer } from "../../plugin-runtime/agent-event-buffer";
 import { normalizeQuestionProcessEvent } from "../../plugin-runtime/process-events";
 import { getPluginWorkerInvocation } from "../../plugin-runtime/plugin-worker-runtime";
+import { STDERR_BUFFER_CHARS, STDERR_DETAIL_CHARS } from "../stderr-limits";
 import { ToolFileDiffFallback, type ToolFileTarget } from "../../plugin-runtime/turn-file-diff";
+import type { ReviewBaselineSink } from "../../plugin-runtime/baseline-store";
 import { loadCodexHistorySnapshot } from "./history";
 import type {
   AgentActionCatalogEntry,
@@ -124,10 +126,15 @@ export class CodexAgent {
   private intentionalExits = new WeakSet<ChildProcess>();
   private hostSystemPrompt = "";
   private guidancePendingId: string | null = null;
-  private readonly toolFileDiffFallback = new ToolFileDiffFallback();
+  private readonly toolFileDiffFallback: ToolFileDiffFallback;
 
-  constructor(hppSessionId = "default", emit?: (event: UnknownRecord) => void) {
+  constructor(
+    hppSessionId = "default",
+    emit?: (event: UnknownRecord) => void,
+    baselineSink?: ReviewBaselineSink,
+  ) {
     this.eventBuffer = new AgentEventBuffer(hppSessionId, emit);
+    this.toolFileDiffFallback = new ToolFileDiffFallback(baselineSink);
   }
 
   get sessionFilePath(): string | null {
@@ -172,7 +179,7 @@ export class CodexAgent {
     const decoder = new StringDecoder("utf8");
     let buffer = "";
     let stderrText = "";
-    const getWorkerErrorDetail = () => stderrText.trim().slice(-2000);
+    const getWorkerErrorDetail = () => stderrText.trim().slice(-STDERR_DETAIL_CHARS);
     child.stdout?.on("data", (chunk: Buffer) => {
       buffer += decoder.write(chunk);
       while (true) {
@@ -199,7 +206,7 @@ export class CodexAgent {
 
     child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
-      stderrText = `${stderrText}${text}`.slice(-4000);
+      stderrText = `${stderrText}${text}`.slice(-STDERR_BUFFER_CHARS);
       console.log("[codex-worker]", text.trim());
     });
 

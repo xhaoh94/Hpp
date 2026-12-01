@@ -302,7 +302,7 @@ describe("process event normalization", () => {
     })).toEqual({
       type: "tool_end",
       filePath: "src/a.ts",
-      files: [{ file: "src/a.ts", action: undefined }],
+      files: [{ file: "src/a.ts", action: undefined, changed: true }],
     });
   });
 

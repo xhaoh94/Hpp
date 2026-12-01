@@ -8,6 +8,7 @@ import { commandExists } from "../utils/command-utils";
 import { listInstalledEditors, resolveEditorAppPath, runCli } from "../editor-bridge/installers";
 import { findDesktopIconPath } from "../editor-bridge/desktop-icon";
 import { ReviewUndoService } from "./rebuild-file";
+import { ReviewBaselineStore } from "../plugin-runtime/baseline-store";
 import type {
   PrepareReviewUndoRequest,
   ReviewUndoTarget,
@@ -15,6 +16,7 @@ import type {
 import { isFileEntryExcluded, normalizeFileFilters } from "../../shared/file-filters";
 import { collectProjectFileIndex } from "./project-file-indexer";
 import { startFileWatch, stopFileWatch } from "./file-watchers";
+import { getHppDataDir } from "../utils/hpp-data-dir";
 
 const SEARCH_RESULT_LIMIT = 50;
 const MAX_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024;
@@ -62,10 +64,24 @@ function getImageMimeType(filePath: string) {
 }
 
 export function registerFileHandlers() {
+  // 必须与插件宿主进程的 meta.dataDir 完全同源（getHppDataDir = userData/hpp-data）。
+  // 不能读 HPP_DATA_DIR：该变量允许被外部注入，而宿主进程会用 meta.dataDir
+  // 覆盖它，两者一旦分叉，所有撤销都会报「修改前快照已失效」。
+  const baselineStore = ReviewBaselineStore.fromDataDir(getHppDataDir());
   const reviewUndoService = new ReviewUndoService({
     stateRoot: join(app.getPath("userData"), "review-undo"),
     backupRoot: join(app.getPath("userData"), "undo-backups"),
+    baselines: baselineStore ?? undefined,
   });
+  if (baselineStore) {
+    try {
+      // 历史消息里的 diff 引用生命周期远长于一次会话；prepare 之后基线已
+      // 复制进撤销事务目录，这里的清理只影响「尚未建立事务」的引用。
+      baselineStore.prune(30 * 24 * 60 * 60 * 1000);
+    } catch {
+      // 清理失败不影响功能，下次启动再试。
+    }
+  }
 
   ipcMain.handle("fs:watchPath", (event, targetPath: string, recursive = false) => {
     return startFileWatch(event.sender, targetPath, recursive === true);

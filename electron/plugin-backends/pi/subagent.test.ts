@@ -183,6 +183,59 @@ describe("Pi subagent lifecycle", () => {
     agent.dispose();
   });
 
+  it("dedupes repeated results for the same background task", () => {
+    const events: AgentEvent[] = [];
+    const agent = new PiSDKAgent("hpp-session", (event) => events.push(event as AgentEvent));
+    const handle = createToolMessage(agent);
+
+    handle({
+      type: "subagent_background",
+      toolCallId: "call-bg-dup",
+      background: true,
+      args: { background: true },
+      result: {
+        background: true,
+        details: {
+          version: 1,
+          background: true,
+          results: [
+            {
+              id: "sa_dup",
+              status: "completed",
+              background: true,
+              agent: "scout",
+              task: "后台检查",
+              title: "后台检查",
+              exitCode: 0,
+              output: "完成",
+            },
+            {
+              id: "sa_dup",
+              status: "running",
+              background: true,
+              agent: "scout",
+              task: "后台检查",
+              title: "后台检查",
+              exitCode: -1,
+              message: "还在跑",
+            },
+          ],
+        },
+      },
+    });
+
+    // 同一个 taskId 只能保留一项，且终态优先；否则监视窗会残留 running。
+    const last = events.filter((event) => event.type === "subagent_event").at(-1) as
+      | { state?: string; subagents?: Array<Record<string, unknown>> }
+      | undefined;
+    expect(last).toMatchObject({
+      state: "completed",
+      subagents: [expect.objectContaining({ taskId: "sa_dup", status: "completed" })],
+    });
+    expect(last?.subagents).toHaveLength(1);
+    agent.dispose();
+  });
+
   it("opens and settles a host-initiated turn for auto-wake", () => {
     const events: AgentEvent[] = [];
     const agent = new PiSDKAgent("hpp-session", (event) => events.push(event as AgentEvent));

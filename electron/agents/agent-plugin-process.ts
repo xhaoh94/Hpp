@@ -36,6 +36,13 @@ type HostMethods = Record<string, (...args: unknown[]) => unknown>;
 // unbounded wait here hangs the whole session initialization chain.
 const PLUGIN_HOST_LOAD_TIMEOUT_MS = 30_000;
 
+/** 发出 shutdown 请求后等宿主应答的窗口；超时就升级为杀进程树。 */
+const PLUGIN_HOST_SHUTDOWN_TIMEOUT_MS = 1_000;
+/** shutdown 应答后等进程自行退出的时间。 */
+const PLUGIN_HOST_EXIT_TIMEOUT_MS = 1_000;
+/** 杀进程树后等待子进程被回收的时间。 */
+const PLUGIN_HOST_KILL_GRACE_MS = 500;
+
 export interface PluginHostCapabilities {
   getStatus: boolean;
   update: boolean;
@@ -176,11 +183,11 @@ export class AgentPluginProcess {
     this.shutdownPromise = (async () => {
       await Promise.race([
         this.request("shutdown").catch(() => undefined),
-        new Promise((resolve) => setTimeout(resolve, 1000)),
+        new Promise((resolve) => setTimeout(resolve, PLUGIN_HOST_SHUTDOWN_TIMEOUT_MS)),
       ]);
-      if (!(await this.waitForExit(child, 1000))) {
+      if (!(await this.waitForExit(child, PLUGIN_HOST_EXIT_TIMEOUT_MS))) {
         await this.killProcessTree(child);
-        await this.waitForExit(child, 500);
+        await this.waitForExit(child, PLUGIN_HOST_KILL_GRACE_MS);
       }
       if (this.child === child) this.child = null;
       this.rejectPending(new Error("Plugin host stopped."));

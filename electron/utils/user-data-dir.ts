@@ -5,7 +5,7 @@ import { join } from "node:path";
 export const DEV_USER_DATA_DIR_NAME = "dev";
 
 /** `hpp-data` 的业务数据目录名（settings / 会话 / Pi SDK runtime …）。 */
-const HPP_DATA_DIR_NAME = "hpp-data";
+export const HPP_DATA_DIR_NAME = "hpp-data";
 
 /**
  * dev 模式该用的 userData 目录。

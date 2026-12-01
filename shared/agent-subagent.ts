@@ -1,3 +1,5 @@
+import { MAX_SUBAGENT_LABEL_LENGTH } from "./text-limits";
+
 export type AgentSubagentPoolEntry = {
   /** `provider/modelId`，与 `--model` / message.model 的口径一致。 */
   model: string;
@@ -75,7 +77,7 @@ export function normalizeAgentSubagentPool(value: unknown): AgentSubagentPoolEnt
     const model = nonEmptyString(raw.model);
     if (!model || model.length > 200 || seen.has(model)) continue;
     seen.add(model);
-    const label = nonEmptyString(raw.label)?.slice(0, 80);
+    const label = nonEmptyString(raw.label)?.slice(0, MAX_SUBAGENT_LABEL_LENGTH);
     entries.push({
       model,
       ...(label ? { label } : {}),

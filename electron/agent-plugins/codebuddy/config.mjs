@@ -21,6 +21,19 @@ const DEFAULT_LOGIN_TIMEOUT_MS = 180_000;
 const MAX_LOGIN_TIMEOUT_MS = 600_000;
 const LOGIN_POLL_INTERVAL_MS = 1_500;
 /**
+ * 登录探测节奏：auth_success 命中立即探测（最小间隔 3s 防抖）；
+ * 未命中时先等 40s，再每 8s 发一次真实探测兜底。
+ */
+const LOGIN_PROBE_MIN_INTERVAL_MS = 3_000;
+const LOGIN_PROBE_FALLBACK_DELAY_MS = 40_000;
+const LOGIN_PROBE_FALLBACK_INTERVAL_MS = 8_000;
+/** PTY 输出只保留尾部若干字符：tailText 用于日志摘要，buffer 用于信任/登录提示匹配。 */
+const PTY_OUTPUT_TAIL_CHARS = 2_000;
+const PTY_OUTPUT_BUFFER_CHARS = 4_000;
+/** 无头 PTY 尺寸：够 TUI 完整渲染，又不至于让日志过长。 */
+const PTY_COLS = 120;
+const PTY_ROWS = 40;
+/**
  * 每个账号一个独立目录，隔离桌面端数据根。
  * Windows 上 CLI 的登录态存在
  * `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\Tencent-Cloud.coding-copilot.info`
@@ -621,8 +634,8 @@ export function startBackgroundLogin(cli, loginMethod = "chinese", onOutput, opt
       isWindows ? ["/d", "/s", "/c", scriptPath] : [scriptPath],
       {
         name: "xterm-256color",
-        cols: 120,
-        rows: 40,
+        cols: PTY_COLS,
+        rows: PTY_ROWS,
         // cwd 不能用账号 HOME：CLI 会把 cwd 当项目目录去问「是否信任这个文件夹」。
         cwd: options?.cwd || process.cwd(),
         env: { ...process.env, ...(options?.env || {}) },
@@ -651,13 +664,13 @@ export function startBackgroundLogin(cli, loginMethod = "chinese", onOutput, opt
   };
   child.onData((chunk) => {
     const text = stripAnsi(chunk);
-    tailText = `${tailText}${text}`.slice(-2000);
+    tailText = `${tailText}${text}`.slice(-PTY_OUTPUT_TAIL_CHARS);
     // 只把前几段非空输出落日志，避免 TUI 重绘把日志撑爆。
     if (onOutput && text.trim() && loggedChunks < 40) {
       loggedChunks += 1;
       onOutput(`[pty] ${text.trim().slice(0, 300)}`);
     }
-    buffer = `${buffer}${text}`.slice(-4000);
+    buffer = `${buffer}${text}`.slice(-PTY_OUTPUT_BUFFER_CHARS);
     if (!trustConfirmed && /Do you trust the files/i.test(buffer)) {
       trustConfirmed = true;
       try {
@@ -904,8 +917,10 @@ export async function login(context, args = {}) {
     // 40 秒内没命中再用真实探测兜底（每次会发一个极短的模型请求）。
     const now = Date.now();
     const authSuccess = findRecentAuthSuccess(startedAt, now, accountLogHome);
-    const shouldProbe = authSuccess || (now - startedAt > 40_000 && now - probedAt >= 8000);
-    if (shouldProbe && now - probedAt >= 3000) {
+    const shouldProbe = authSuccess
+      || (now - startedAt > LOGIN_PROBE_FALLBACK_DELAY_MS
+        && now - probedAt >= LOGIN_PROBE_FALLBACK_INTERVAL_MS);
+    if (shouldProbe && now - probedAt >= LOGIN_PROBE_MIN_INTERVAL_MS) {
       probedAt = now;
       if (await probeCliAuth(cli, 20_000, accountEnvVars)) {
         log.write(`[result] success via cli probe (authSuccess=${authSuccess})`);

@@ -106,6 +106,29 @@ describe("shared model rules", () => {
     expect(getThinkingToggleLevel(null)).toBe("medium");
   });
 
+  it("keeps the thinking toggle usable when the model only declares one level", () => {
+    // 只选一档的自定义模型：off 不在列表里，但必须仍能关成 off（开=该档）。
+    const single = { ...models[0], supportedThinkingLevels: ["high"], thinkingLevelMode: "toggle" as const };
+    expect(getEffectiveThinkingLevelMode(single)).toBe("toggle");
+    expect(getThinkingToggleLevel(single)).toBe("high");
+    expect(normalizeModelThinkingLevel("off", single)).toBe("off");
+    expect(isModelThinkingLevelSelectable(single, "off")).toBe(true);
+    expect(isModelThinkingLevelSelectable(single, "high")).toBe(true);
+
+    // 「关闭 + 极高」：非 off 档位只有一个 → 仍为开关，不能用下拉。
+    const withOff = { ...models[0], supportedThinkingLevels: ["off", "xhigh"], thinkingLevelMode: "toggle" as const };
+    expect(getEffectiveThinkingLevelMode(withOff)).toBe("toggle");
+    expect(getThinkingToggleLevel(withOff)).toBe("xhigh");
+    expect(normalizeModelThinkingLevel("off", withOff)).toBe("off");
+    expect(isModelThinkingLevelSelectable(withOff, "xhigh")).toBe(true);
+
+    // 声明里只有 off（后端未上报可选档位）时也不能变成“只能关”：开走默认 medium。
+    const onlyOff = { ...models[0], supportedThinkingLevels: ["off"], thinkingLevelMode: "toggle" as const };
+    expect(getThinkingToggleLevel(onlyOff)).toBe("medium");
+    expect(normalizeModelThinkingLevel("medium", onlyOff)).toBe("medium");
+    expect(isModelThinkingLevelSelectable(onlyOff, "medium")).toBe(true);
+  });
+
   it("formats context usage like '53.4% · 160.3K / 300.0K 上下文已使用'", () => {
     expect(formatContextUsageDetail({ contextWindow: 300000, usedTokens: 160300 }))
       .toBe("53.4% · 160.3K / 300.0K 上下文已使用");

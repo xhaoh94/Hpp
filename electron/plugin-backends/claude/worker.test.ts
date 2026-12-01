@@ -88,6 +88,17 @@ class FakeQuery {
         this.enqueue({ type: "system", subtype: "task_started", task_id: "bash-task-1", tool_use_id: "bash-tool-1", task_type: "local_bash", description: "确认 present 扩展引用并定位 pi SDK 安装", session_id: this.sessionId });
         this.enqueue({ type: "system", subtype: "task_notification", task_id: "bash-task-1", tool_use_id: "bash-tool-1", status: "stopped", session_id: this.sessionId });
         this.enqueue({ type: "user", uuid: "bash-result", session_id: this.sessionId, parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "bash-tool-1", content: "Command did not complete within its 60s timeout" }] }, tool_use_result: { stdout: "", stderr: "", interrupted: false } });
+      } else if (text === "background-return") {
+        // 主回合结束后，Claude SDK 会自己注入 <task-notification> 并拉起
+        // 新一轮 assistant 输出。这轮没有用户 prompt，worker 必须登记宿主回合。
+        this.enqueue({ type: "assistant", uuid: "assistant-background-main", session_id: this.sessionId, parent_tool_use_id: null, message: { role: "assistant", content: [{ type: "text", text: "后台任务已派发" }] } });
+        setTimeout(() => {
+          this.enqueue({ type: "system", subtype: "task_started", task_id: "task-background-1", tool_use_id: "tool-background-1", task_type: "local_agent", subagent_type: "fork", description: "搜索硬编码兜底", is_backgrounded: true, session_id: this.sessionId });
+          this.enqueue({ type: "system", subtype: "task_notification", task_id: "task-background-1", tool_use_id: "tool-background-1", status: "completed", total_tokens: 42, session_id: this.sessionId });
+          this.enqueue({ type: "user", uuid: "task-notification-background-1", session_id: this.sessionId, parent_tool_use_id: null, message: { role: "user", content: "<task-notification>\\n<task-id>task-background-1</task-id>\\n<status>completed</status>\\n<result>后台搜索完成</result>\\n</task-notification>" } });
+          this.enqueue({ type: "assistant", uuid: "assistant-background-wake", session_id: this.sessionId, parent_tool_use_id: null, message: { role: "assistant", content: [{ type: "text", text: "后台任务已完成，继续整合" }] } });
+          this.enqueue({ type: "result", subtype: "success", is_error: false, uuid: "result-background-wake", session_id: this.sessionId, usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: 0 });
+        }, 30);
       } else if (text === "usage-progress") {
         // 一条响应会被拆成多帧（thinking / text / tool_use），每帧带同一份 usage。
         const frame = (messageId, block, usage) => this.enqueue({
@@ -376,6 +387,13 @@ describe("Claude Agent SDK worker", () => {
         .resolves.toMatchObject({ type: "model_changed" });
       expect(worker.messages.some((message) => message.type === "error" && message.id === "set-model-lazy")).toBe(false);
 
+      // 思考档位同样必须纯本地：启动/切模型时如果立刻重建 query，CLI 会校验模型，
+      // 模型失效就变成「Agent 启动失败」，而这时用户还没发任何消息。
+      worker.send({ id: "set-thinking-lazy", type: "setThinkingLevel", level: "high" });
+      await expect(worker.waitFor((message) => message.type === "thinking_level_changed" && message.id === "set-thinking-lazy"))
+        .resolves.toMatchObject({ type: "thinking_level_changed", level: "high" });
+      expect(worker.messages.some((message) => message.type === "error" && message.id === "set-thinking-lazy")).toBe(false);
+
       // 真正发消息时才应用新模型，并把渠道原文报在聊天里。
       worker.send({ id: "prompt-after-switch", type: "prompt", message: "hello", permissionMode: "auto" });
       const switchError = await worker.waitFor(
@@ -460,6 +478,28 @@ describe("Claude Agent SDK worker", () => {
       type: "text_delta",
       delta: "child text must stay out of the parent stream",
     }));
+  });
+
+  it("turns a post-turn background notification into a host turn", async () => {
+    const worker = await initialize();
+    worker.send({ id: "prompt-background", type: "prompt", message: "background-return", permissionMode: "full-access" });
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "prompt-background");
+
+    const host = await worker.waitFor((message) => message.type === "host_turn_started");
+    expect(String(host.id)).toMatch(/^host:/);
+    expect(host.taskIds).toEqual(["task-background-1"]);
+    expect(host.clientUserMessageId).toBe(`host:${String(host.id)}`);
+    // SDK 用 is_backgrounded 标记后台任务；worker 必须把这个标记带进事件，
+    // 否则主回合结束后渲染层会把仍在跑的子任务从监视窗过滤掉。
+    expect(worker.messages).toContainEqual(expect.objectContaining({
+      type: "subagent_started",
+      taskId: "task-background-1",
+      background: true,
+    }));
+
+    // host 回合的 assistant 输出必须被转发，且用 host id 收尾。
+    await worker.waitFor((message) => message.type === "message_end" && message.text === "后台任务已完成，继续整合");
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === host.id);
   });
 
   it("does not expose an echoed Task input as the subagent result", async () => {
@@ -739,14 +779,48 @@ describe("Claude Agent SDK worker", () => {
       .resolves.toMatchObject({ sessionFilePath: "stale-placeholder-session" });
   });
 
-  it("switches supported thinking levels and rejects minimal", async () => {
+  it("switches supported thinking levels and maps Hpp-only levels to SDK effort", async () => {
     const worker = await initialize();
     worker.send({ id: "thinking-high", type: "setThinkingLevel", level: "high" });
     await expect(worker.waitFor((message) => message.type === "thinking_level_changed" && message.id === "thinking-high"))
       .resolves.toMatchObject({ level: "high" });
+    // minimal / ultra 不在 SDK 的 EffortLevel 里，但渠道配置允许选：worker 接受这些档位，
+    // 只在真正请求 SDK 时映射到最接近的一档，不能因为“SDK 不认识”就拒绝。
     worker.send({ id: "thinking-minimal", type: "setThinkingLevel", level: "minimal" });
-    await expect(worker.waitFor((message) => message.type === "error" && message.id === "thinking-minimal"))
+    await expect(worker.waitFor((message) => message.type === "thinking_level_changed" && message.id === "thinking-minimal"))
+      .resolves.toMatchObject({ level: "minimal" });
+    worker.send({ id: "thinking-ultra", type: "setThinkingLevel", level: "ultra" });
+    await expect(worker.waitFor((message) => message.type === "thinking_level_changed" && message.id === "thinking-ultra"))
+      .resolves.toMatchObject({ level: "ultra" });
+    // 配置里手输的自定义档位也保留（请求 SDK 时映射到 medium），不能在聊天处消失。
+    worker.send({ id: "thinking-custom", type: "setThinkingLevel", level: "deep" });
+    await expect(worker.waitFor((message) => message.type === "thinking_level_changed" && message.id === "thinking-custom"))
+      .resolves.toMatchObject({ level: "deep" });
+    worker.send({ id: "thinking-empty", type: "setThinkingLevel", level: "" });
+    await expect(worker.waitFor((message) => message.type === "error" && message.id === "thinking-empty"))
       .resolves.toMatchObject({ error: "UNSUPPORTED_THINKING_LEVEL" });
+  });
+
+  it("keeps custom thinking levels declared by the channel configuration", async () => {
+    // 不能在发现模型时按 SDK 白名单过滤档位：一旦「关闭 + 最高」只剩“关闭”，
+    // 聊天处就会退化成永远关着（开不起来）。
+    const config = {
+      providers: [{
+        ...providerConfig.providers[0],
+        models: [{
+          id: "claude-test",
+          name: "Claude Test",
+          reasoning: true,
+          imageInput: true,
+          supportedThinkingLevels: ["off", "max", "ultra"],
+        }],
+      }],
+    };
+    const worker = await initialize("new-session", true, config);
+    const ready = worker.messages.find((message) => message.type === "ready") as {
+      models?: Array<{ supportedThinkingLevels?: string[] }>;
+    };
+    expect(ready.models?.[0]?.supportedThinkingLevels).toEqual(["off", "max", "ultra"]);
   });
 
   it("lists SDK commands and executes the selected action with slash syntax", async () => {

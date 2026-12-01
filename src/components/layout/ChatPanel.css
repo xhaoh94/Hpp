@@ -3537,6 +3537,13 @@
   transition: transform 0.15s ease;
 }
 
+.chat-diff-file-unavailable {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .chat-diff-file-chevron.expanded {
   transform: rotate(180deg);
 }

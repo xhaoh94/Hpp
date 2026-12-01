@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildFullFileDiff, buildReviewDiff } from "../../shared/patch-split";
+import { ReviewBaselineStore } from "../plugin-runtime/baseline-store";
+import { ToolFileDiffFallback } from "../plugin-runtime/turn-file-diff";
 import { ReviewUndoService } from "./rebuild-file";
 
 const tempDirs: string[] = [];
@@ -17,10 +19,15 @@ const createRepo = () => {
 const createService = () => {
   const root = mkdtempSync(join(tmpdir(), "hpp-hunk-state-"));
   tempDirs.push(root);
-  return new ReviewUndoService({
-    stateRoot: join(root, "state"),
-    backupRoot: join(root, "backups"),
-  });
+  const store = new ReviewBaselineStore(join(root, "baselines"));
+  return {
+    store,
+    service: new ReviewUndoService({
+      stateRoot: join(root, "state"),
+      backupRoot: join(root, "backups"),
+      baselines: store,
+    }),
+  };
 };
 const writeLines = (file: string, lines: string[]) => {
   mkdirSync(dirname(file), { recursive: true });
@@ -35,7 +42,7 @@ afterEach(() => {
 describe("hunk undo end-to-end (dialog contract)", () => {
   it("reverts exactly the hunk the dialog's pair view labels", async () => {
     const dir = createRepo();
-    const service = createService();
+    const { store, service } = createService();
     const file = join(dir, "src", "app.ts");
     const base = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
     writeLines(file, base);
@@ -43,19 +50,25 @@ describe("hunk undo end-to-end (dialog contract)", () => {
     execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base"], { cwd: dir });
 
     // 两个相距很远的独立修改 → canonical patch 应有 2 个 hunk
+    const fallback = new ToolFileDiffFallback(store);
+    fallback.onToolStart(dir, { toolKind: "write_file", filePath: "src/app.ts" });
     const edited = [...base];
     edited[2] = "line 3 EDITED";
     edited[25] = "line 26 EDITED";
     writeLines(file, edited);
+    const computed = fallback.resolve(dir, { toolKind: "write_file", filePath: "src/app.ts" });
+    expect(computed).not.toBeNull();
+    if (!computed) return;
 
     // 前端流程：diffs → buildReviewDiff → reviewSources → prepare
-    const diffs = [{ file: "src/app.ts", patch: execFileSync("git", ["diff"], { cwd: dir, encoding: "utf8" }), additions: 2, deletions: 0 }];
-    const sourceFiles = buildReviewDiff(diffs, dir);
+    const sourceFiles = buildReviewDiff([computed], dir);
+    expect(sourceFiles[0].baselineRef).toBeTruthy();
     const reviewSources = sourceFiles.map((f) => ({
       file: f.file,
       patches: f.patches,
       status: f.status,
       statusExplicit: f.statusExplicit === true,
+      ...(f.baselineRef ? { baselineRef: f.baselineRef } : {}),
     }));
     const prep = await service.prepare({ reviewId: "msg-1", projectPath: dir, files: reviewSources });
     expect(prep.success).toBe(true);

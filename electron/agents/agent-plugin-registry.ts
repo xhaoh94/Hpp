@@ -14,6 +14,8 @@ import {
   getExecFileInvocation,
   getNpmInvocation,
 } from "../utils/command-utils";
+import { getHppDataDir } from "../utils/hpp-data-dir";
+import { getWindowsSystemRoot } from "../utils/windows-paths";
 import { getLatestNpmPackageVersion, getNpmPackageVersionInfo } from "../utils/npm-registry";
 import type {
   AgentBuiltinExtensionSupport,
@@ -152,10 +154,6 @@ const DEFAULT_PLUGIN_CAPABILITIES: AgentCapabilities = {
 // 引导按钮应保持隐藏（capabilities.guidance 仍为 false）。
 const MIN_OPENCODE_GUIDANCE_VERSION = "1.18.18";
 
-function getDataDir() {
-  return join(app.getPath("userData"), "hpp-data");
-}
-
 function getPluginInstallDir() {
   // dev 模式：源码即真理——agent-plugin 走源码目录，HMR 拉不到 plugin host
   // 子进程，缓存的 manifest 又是只读一次的模块级单例，因此源码改了必须
@@ -163,7 +161,7 @@ function getPluginInstallDir() {
   if (!app.isPackaged && process.env.NODE_ENV !== "production" && process.env.NODE_ENV !== "test") {
     return join(app.getAppPath(), "electron", "agent-plugins");
   }
-  return join(getDataDir(), "agent-plugins");
+  return join(getHppDataDir(), "agent-plugins");
 }
 
 function normalizeVersionSpec(value: unknown): string | undefined {
@@ -780,7 +778,7 @@ async function terminateOrphanedWindowsCliProcesses(command: string): Promise<nu
   const commandName = basename(command).replace(/\.(?:cmd|bat|com|exe)$/i, "");
   if (!/^[a-zA-Z0-9._-]+$/.test(commandName)) return 0;
   const powershell = join(
-    process.env.SystemRoot || "C:\\Windows",
+    getWindowsSystemRoot(),
     "System32",
     "WindowsPowerShell",
     "v1.0",
@@ -2008,7 +2006,7 @@ export class AgentPluginRegistry {
           {
             agentId,
             pluginDir: record.pluginDir,
-            dataDir: getDataDir(),
+            dataDir: getHppDataDir(),
             appVersion: app.getVersion(),
           },
           hostApi as unknown as Record<string, (...args: unknown[]) => unknown>,

@@ -49,6 +49,18 @@ describe("SubagentMonitor", () => {
     expect(html).not.toContain("subagent-monitor-panel");
   });
 
+  it("全是后台任务时胶囊明确写后台，主回合结束后仍能看见", () => {
+    const html = render({
+      subagents: [
+        subagent({ background: true }),
+        subagent({ id: "s2", label: "Scout", background: true }),
+      ],
+    });
+
+    expect(html).toContain("2 个后台任务运行中");
+    expect(html).not.toContain("个 Subagent 运行中");
+  });
+
   it("展开后显示任务列表、当前活动与实时输出", () => {
     const html = render({
       subagents: [

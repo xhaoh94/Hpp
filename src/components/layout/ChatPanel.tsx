@@ -132,13 +132,15 @@ import {
 } from "./agentEventUtils";
 import {
   formatContextUsageDetail,
+  getEffectiveThinkingLevelMode,
   getModelThinkingLevels,
   getOrderedModelProviders,
+  getThinkingLevelLabel,
   includeCurrentModel,
   normalizeModelThinkingLevel,
   toContextUsagePrecision,
 } from "@shared/models";
-import { collectProcessDiffs } from "@shared/diff-summary";
+import { collectProcessDiffs, isChangeWithoutDiff } from "@shared/diff-summary";
 import { MessageArtifacts } from "./MessageArtifacts";
 import {
   DEFAULT_OUTPUT_DETAIL_LEVEL,
@@ -927,11 +929,16 @@ type UserMessageHistoryControlProps = {
   onScrollToMessage: (messageId: string) => void;
 };
 
+/** 上下文占用达到这些比例时切换状态色：危险 / 警告 / 提醒。 */
+const CONTEXT_USAGE_CRITICAL_RATIO = 0.95;
+const CONTEXT_USAGE_DANGER_RATIO = 0.85;
+const CONTEXT_USAGE_WARNING_RATIO = 0.7;
+
 const getContextUsageTone = (ratio?: number) => {
   if (ratio === undefined) return "unknown";
-  if (ratio >= 0.95) return "critical";
-  if (ratio >= 0.85) return "danger";
-  if (ratio >= 0.7) return "warning";
+  if (ratio >= CONTEXT_USAGE_CRITICAL_RATIO) return "critical";
+  if (ratio >= CONTEXT_USAGE_DANGER_RATIO) return "danger";
+  if (ratio >= CONTEXT_USAGE_WARNING_RATIO) return "warning";
   return "normal";
 };
 
@@ -944,6 +951,11 @@ const STATUS_RING_CIRCUMFERENCE = 2 * Math.PI * STATUS_RING_RADIUS;
 // 发言记录弹窗的虚拟行高度估算：12px 文本行高（约 16.8px）+ 上下 8px padding
 // + 1px 底部边框。真实高度由 ResizeObserver 测量后自动校正。
 const USER_HISTORY_ITEM_ESTIMATED_HEIGHT = 34;
+
+/** 队列消息重试退避：100ms 起步，指数增长，封顶 2s。 */
+const QUEUE_RETRY_BASE_DELAY_MS = 100;
+const QUEUE_RETRY_MAX_DELAY_MS = 2_000;
+const QUEUE_RETRY_MAX_EXPONENT = 5;
 
 const UserMessageHistoryControl = memo(function UserMessageHistoryControl({
   open,
@@ -1247,14 +1259,15 @@ const ChatMessageItem = memo(function ChatMessageItem({
   const processDiffs = collectProcessDiffs(msg.process);
   const visibleDiffs = !processRunning ? [...(msg.diffs || []), ...processDiffs] : [];
   const hasDiffs = visibleDiffs.length > 0;
-  // 只有带补丁 / 增删计数的改动才进 diff 面板：新建文件（write）在 process 里
-  // 也是一条 written 记录，但它没有 patch，放进 diff 面板只会是个空卡片，
-  // 同时还会把「产物」里的同名文件挤掉。
-  const substantiveDiffs = visibleDiffs.filter((diff) => (
-    String(diff.patch || "").trim().length > 0
-    || (diff.additions || 0) > 0
-    || (diff.deletions || 0) > 0
-  ));
+  // diff 面板只排除「完全没有变更证据」的条目。源码文件一旦被写入工具触碰，
+// 即使拿不到 patch 也要保留（UI 会提示无法生成差异），否则它既不在 diff
+// 面板、也不在产物（源码永不算产物），用户就彻底看不到这次改动。
+const substantiveDiffs = visibleDiffs.filter((diff) => (
+  String(diff.patch || "").trim().length > 0
+  || (diff.additions || 0) > 0
+  || (diff.deletions || 0) > 0
+  || isChangeWithoutDiff(diff)
+));
   // 变更文件卡片（diff 面板）属于“改了什么”的内容，与输出等级无关：
   // 不管是简洁/标准/详细都要完整显示，否则用户会以为没有改动。
   const showDiffBlock = substantiveDiffs.length > 0;
@@ -2202,7 +2215,10 @@ const MessageQueueDispatcher = memo(function MessageQueueDispatcher({
     if (queueRetryTimersRef.current.has(sessionId)) return;
     const attempt = (queueRetryAttemptsRef.current.get(sessionId) || 0) + 1;
     queueRetryAttemptsRef.current.set(sessionId, attempt);
-    const delay = Math.min(2_000, 100 * (2 ** Math.min(attempt - 1, 5)));
+    const delay = Math.min(
+      QUEUE_RETRY_MAX_DELAY_MS,
+      QUEUE_RETRY_BASE_DELAY_MS * (2 ** Math.min(attempt - 1, QUEUE_RETRY_MAX_EXPONENT)),
+    );
     const timer = setTimeout(() => {
       queueRetryTimersRef.current.delete(sessionId);
       queueRetryReadyRef.current.add(sessionId);
@@ -4043,8 +4059,12 @@ export function ChatPanel({
         isProcessActive: (targetSessionId) => sessionRuntimeRef.current[targetSessionId]?.processActive === true,
       });
     } catch (error) {
-      if (error instanceof Error && error.message === "SESSION_BUSY") {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === "SESSION_BUSY") {
         showAppAlert("调整思考级别需要等当前运行结束后再操作。");
+      } else {
+        // 不再静默：切换失败但不提示时，工具栏会停在旧值，看起来就像“点了没反应”。
+        showAppAlert(`切换思考档位失败：${message}`);
       }
     }
   };
@@ -4094,10 +4114,20 @@ export function ChatPanel({
     precision: toContextUsagePrecision(activeSessionContextUsage?.source),
   });
 
-  const thinkingLevels = getModelThinkingLevels(currentModel);
+  const modelThinkingLevels = getModelThinkingLevels(currentModel);
+  // 下拉模式始终保留一个“关闭”入口：off 是 Hpp 的通用关闭态，不要求模型
+  // 档位列表显式声明，否则只声明了可选档位的模型会没有关闭入口。
+  const thinkingLevels = getEffectiveThinkingLevelMode(currentModel) === "levels"
+    && !modelThinkingLevels.some((level) => level.id === "off")
+    ? [{ id: "off", label: getThinkingLevelLabel("off") }, ...modelThinkingLevels]
+    : modelThinkingLevels;
   const normalizedThinkingLevel = normalizeModelThinkingLevel(thinkingLevel, currentModel);
+  // 当前档位可能是列表未声明的 off（只选一档的自定义模型、声明里没有 off 等）：
+  // 这时也要如实显示“关闭”，不能回退到首个档位，否则工具栏会永远停在“开”。
   const currentThinking = thinkingLevels.find((level) => level.id === normalizedThinkingLevel)
-    || thinkingLevels[0];
+    || (normalizedThinkingLevel === "off"
+      ? { id: "off", label: getThinkingLevelLabel("off") }
+      : thinkingLevels[0]);
 
   // No project open - show placeholder
   if (!activeProject) {
@@ -4389,7 +4419,7 @@ export function ChatPanel({
           permissionMode={permissionMode}
           permissionModeSupported={permissionModeSupported}
           permissionOpen={permissionOpen}
-          thinkingLevel={currentThinking?.id || thinkingLevel}
+          thinkingLevel={normalizedThinkingLevel}
           thinkingLevels={thinkingLevels}
           thinkingOpen={thinkingOpen}
           modelRef={modelRef}

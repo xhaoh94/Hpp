@@ -1,6 +1,7 @@
 import { ipcMain, BrowserWindow, dialog, app, type OpenDialogOptions, type SaveDialogOptions } from "electron";
 import { mkdir, readFile, rm, writeFile } from "fs/promises";
 import { dirname, join } from "path";
+import { getHppDataDir } from "../utils/hpp-data-dir";
 import { getAgentPluginRegistry } from "./agent-plugin-registry";
 import { ContextCompactionController } from "./context-compaction-controller";
 import {
@@ -241,7 +242,7 @@ const PI_AGENT_ID = "pi";
  * 在自定义数据目录时变成「写 A 读 B」，而且完全静默。
  */
 function getSettingsJsonPath(): string {
-  return join(app.getPath("userData"), "hpp-data", "settings.json");
+  return join(getHppDataDir(), "settings.json");
 }
 
 async function loadSavedAgentSubagentConfig(agentId: string): Promise<AgentSubagentConfig | undefined> {

@@ -6,6 +6,7 @@ import { join } from "path";
 
 import type { EditorBridgeZedResult } from "../../shared/editor-bridge-protocol";
 import { parseJsonc } from "../utils/jsonc";
+import { getWindowsLocalAppData, getWindowsProgramFiles } from "../utils/windows-paths";
 
 const TASK_LABELS = ["Hpp: 发送选中代码", "Hpp: 发送当前文件"] as const;
 const HPP_TASK_PREFIX = "Hpp: ";
@@ -27,10 +28,10 @@ export function getZedKeymapPath() {
 
 export function zedExecutableCandidates(): string[] {
   if (process.platform === "win32") {
-    const local = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+    const local = getWindowsLocalAppData();
     return [
       join(local, "Programs", "Zed", "zed.exe"),
-      join(process.env.ProgramFiles || "C:\\Program Files", "Zed", "zed.exe"),
+      join(getWindowsProgramFiles(), "Zed", "zed.exe"),
     ];
   }
   if (process.platform === "darwin") return ["/Applications/Zed.app"];

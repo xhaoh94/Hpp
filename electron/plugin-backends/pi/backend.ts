@@ -4,9 +4,12 @@ import { join } from "path";
 import { AgentEventBuffer } from "../../plugin-runtime/agent-event-buffer";
 import { buildDiffsFromToolEvent, isContextCompactionLike, normalizeQuestionProcessEvent, normalizeToolEvent, unwrapToolText, withoutToolDiffPayload } from "../../plugin-runtime/process-events";
 import { getPluginWorkerInvocation } from "../../plugin-runtime/plugin-worker-runtime";
+import { resolvePluginDataDir } from "../../plugin-runtime/plugin-data-dir";
+import { STDERR_BUFFER_CHARS, STDERR_DETAIL_CHARS } from "../stderr-limits";
 import { getBundledModelContextCatalogPath } from "../../agents/model-context-catalog";
 import { appendTimingLogLines, logTiming } from "../../utils/timing-log";
 import { ToolFileDiffFallback } from "../../plugin-runtime/turn-file-diff";
+import type { ReviewBaselineSink } from "../../plugin-runtime/baseline-store";
 import {
   formatSubagentModel,
   humanizeSubagentLabel,
@@ -358,12 +361,31 @@ const buildPiSubagentEvent = (
         : {}),
     };
   });
-  const subagents = parsedResults.length > 0
+  const parsedSubagents = parsedResults.length > 0
     ? parsedResults
     : getPiSubagentTaskItems(args, terminal ? "completed" : "pending").map((item, index) => ({
       ...item,
       id: `${toolCallId}:${index + 1}`,
     }));
+  // 同一个后台任务可能在 partial/terminal 事件里重复出现，例如
+  // `sa_x:1` 已完成、`sa_x:2` 仍是 running。按 taskId 去重：终态优先，
+  // 否则保留最新；否则监视窗会一直挂着一条已不存在的 running 任务。
+  const subagentsByTaskId = new Map<string, (typeof parsedSubagents)[number]>();
+  for (const subagent of parsedSubagents) {
+    const taskId = (subagent as { taskId?: string }).taskId;
+    const key = taskId || subagent.id;
+    const previous = subagentsByTaskId.get(key);
+    if (!previous) {
+      subagentsByTaskId.set(key, subagent);
+      continue;
+    }
+    const isTerminal = (status: string) =>
+      status === "completed" || status === "error" || status === "interrupted";
+    if (isTerminal(subagent.status) || !isTerminal(previous.status)) {
+      subagentsByTaskId.set(key, subagent);
+    }
+  }
+  const subagents = [...subagentsByTaskId.values()];
   const state = getPiSubagentOverallState(subagents, record, terminal);
   const childStopReason = subagents
     .map((subagent) => "stopReason" in subagent ? subagent.stopReason : undefined)
@@ -407,7 +429,7 @@ export class PiSDKAgent {
   private processForCleanup: ChildProcess | null = null;
   private projectPath = "";
   private _sessionFilePath: string | null = null;
-  private readonly toolFileDiffFallback = new ToolFileDiffFallback();
+  private readonly toolFileDiffFallback: ToolFileDiffFallback;
   private eventBuffer: AgentEventBuffer;
   private pendingResponses = new Map<string, (data: UnknownRecord) => void>();
   private requestId = 0;
@@ -450,9 +472,15 @@ export class PiSDKAgent {
   private completedToolCallIds = new Set<string>();
   private ignoredToolCallIds = new Set<string>();
 
-  constructor(hppSessionId = "default", emit?: (event: UnknownRecord) => void) {
+  constructor(
+    hppSessionId = "default",
+    emit?: (event: UnknownRecord) => void,
+    baselineSink?: ReviewBaselineSink,
+    private readonly dataDir?: string,
+  ) {
     this.hppSessionId = hppSessionId;
     this.eventBuffer = new AgentEventBuffer(hppSessionId, emit);
+    this.toolFileDiffFallback = new ToolFileDiffFallback(baselineSink);
   }
 
   private readonly hppSessionId: string;
@@ -510,7 +538,8 @@ export class PiSDKAgent {
     this.emitEvent({ type: "agent_init", agentId: "pi" });
 
     const worker = getPluginWorkerInvocation("pi-sdk-worker.mjs", ["PI_NODE_PATH"], true);
-    const userRuntimeRoot = join(process.env.HPP_DATA_DIR || process.cwd(), "pi-sdk-runtime");
+    const dataDir = resolvePluginDataDir(this.dataDir);
+    const userRuntimeRoot = join(dataDir, "pi-sdk-runtime");
     // Let Pi use its own default config directory (~/.pi/agent), where its
     // CLI and SDK share auth.json/models.json. Hpp only supplies the runtime
     // package location and must not redirect credentials to a separate folder.
@@ -534,7 +563,7 @@ export class PiSDKAgent {
     const decoder = new StringDecoder("utf8");
     let buffer = "";
     let stderrText = "";
-    const getWorkerErrorDetail = () => stderrText.trim().slice(-2000);
+    const getWorkerErrorDetail = () => stderrText.trim().slice(-STDERR_DETAIL_CHARS);
     child.stdout?.on("data", (chunk: Buffer) => {
       buffer += decoder.write(chunk);
       while (true) {
@@ -570,7 +599,7 @@ export class PiSDKAgent {
 
     child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
-      stderrText = `${stderrText}${text}`.slice(-4000);
+      stderrText = `${stderrText}${text}`.slice(-STDERR_BUFFER_CHARS);
       console.log("[pi-sdk-worker]", text.trim());
       // worker 的 [pi-init] 阶段计时走 stderr；正式包里没有 dev 控制台，
       // 所以同时落盘到 logs/hpp-timing.log 供事后分析。
@@ -620,9 +649,9 @@ export class PiSDKAgent {
           compactionConfig: this.compactionConfig,
           subagentConfig: this.subagentConfig,
           builtinExtensions: this.builtinExtensionConfig,
-          subagentDataDir: join(process.env.HPP_DATA_DIR || process.cwd(), "pi-subagents"),
+          subagentDataDir: join(dataDir, "pi-subagents"),
           sessionKey: this.hppSessionId,
-          worktreeBaseDir: join(process.env.HPP_DATA_DIR || process.cwd(), "worktrees"),
+          worktreeBaseDir: join(dataDir, "worktrees"),
         }, (data) => {
           clearTimeout(timeout);
           if (data.type === "ready") {

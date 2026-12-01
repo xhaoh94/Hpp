@@ -21,6 +21,14 @@ describe("collectMessageArtifacts", () => {
     expect(artifacts.map((artifact) => artifact.name)).toEqual(["hpp.apk"]);
   });
 
+  it("识别 tool_end 保留下来的 changed 标记", () => {
+    const artifacts = collectMessageArtifacts(message([
+      { id: "w", type: "tool", toolKind: "write_file", files: [{ file: "release/hpp.apk", changed: true }] },
+      { id: "s", type: "tool", toolKind: "write_file", files: [{ file: "src/new-module.ts", changed: true }] },
+    ]));
+    expect(artifacts.map((artifact) => artifact.name)).toEqual(["hpp.apk"]);
+  });
+
   it("只收集写入类动作与 diff 条目，忽略查看", () => {
     const artifacts = collectMessageArtifacts(message([
       { id: "r", type: "tool", toolKind: "read_file", files: [{ file: "C:/p/viewed.cs", action: "read" }] },

@@ -3,7 +3,6 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, readFileSync, renameSync } from "fs";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "fs/promises";
 import { join } from "path";
-import { app } from "electron";
 import type { SessionDataPurgeRequest } from "../../src/types/ipc";
 import {
   buildSessionMarkdown,
@@ -13,25 +12,28 @@ import {
   type SessionExportResult,
   type SessionSearchHit,
 } from "../../shared/session-export";
+import { MAX_SLUG_LENGTH } from "../../shared/text-limits";
+import { getHppDataDir } from "../utils/hpp-data-dir";
 import { queueNamedWrite } from "../utils/write-queue";
 
-/**
- * dev 模式会在 import 之后把 userData 换成 `<userData>/dev`（见 main.ts），
- * 模块级常量会在那时固化成正式版目录，所以路径一律惰性求值。
- */
-const getDataDir = () => join(app.getPath("userData"), "hpp-data");
 const ALLOWED_STORE_KEYS = new Set(["settings", "projects", "currentModel", "editor"]);
+/** 会话消息分页：默认一页 500 条，最多 2000 条。 */
+const SESSION_MESSAGES_PAGE_DEFAULT = 500;
+const SESSION_MESSAGES_PAGE_MAX = 2_000;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
-const getSessionMessagesDbPath = () => join(getDataDir(), "session-messages.sqlite");
+const getSessionMessagesDbPath = () => join(getHppDataDir(), "session-messages.sqlite");
 /**
  * Pi 后台子 Agent 的会话/结果目录。文件名由 worker 按会话 id 派生目录，
  * 删除父会话时必须一并清掉，否则会一直堆在磁盘上。
+ *
+ * 必须和插件宿主 meta.dataDir 同源（都是 `<userData>/hpp-data`），不能读
+ * `HPP_DATA_DIR`：外部注入的 env 和宿主 meta 可能分叉，删除时会清错目录。
  */
-const getPiSubagentDataDir = () => join(process.env.HPP_DATA_DIR || getDataDir(), "pi-subagents");
+const getPiSubagentDataDir = () => join(getHppDataDir(), "pi-subagents");
 const sanitizeSubagentDirName = (value: string) =>
-  String(value || "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "default";
+  String(value || "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, MAX_SLUG_LENGTH) || "default";
 /** 旧版把全部会话消息放在这一个 JSON 里，SQLite 上线后只用于一次性导入。 */
-const getLegacySessionMessagesJsonPath = () => join(getDataDir(), "sessionMessages.json");
+const getLegacySessionMessagesJsonPath = () => join(getHppDataDir(), "sessionMessages.json");
 /** freelist 占比达到该值且空闲页够多时才做 VACUUM（它会阻塞主进程并需要约两倍临时空间）。 */
 const VACUUM_MIN_FREE_PAGES = 64;
 const VACUUM_FREE_PAGE_RATIO = 0.2;
@@ -50,7 +52,7 @@ function getStoreFilePath(key: unknown): string {
   if (typeof key !== "string" || !ALLOWED_STORE_KEYS.has(key)) {
     throw new Error("Invalid data store key.");
   }
-  return join(getDataDir(), `${key}.json`);
+  return join(getHppDataDir(), `${key}.json`);
 }
 
 function normalizeSessionId(value: unknown): string {
@@ -62,7 +64,7 @@ function normalizeSessionId(value: unknown): string {
 
 function getSessionMessagesDb(): DatabaseSync {
   if (sessionMessagesDb) return sessionMessagesDb;
-  mkdirSync(getDataDir(), { recursive: true });
+  mkdirSync(getHppDataDir(), { recursive: true });
   const db = new DatabaseSync(getSessionMessagesDbPath());
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -356,10 +358,13 @@ async function exportSessionMarkdown(request: SessionExportRequest): Promise<Ses
 function loadSessionMessagesPage(
   sessionId: string,
   beforeSequence?: number,
-  limit = 500,
+  limit = SESSION_MESSAGES_PAGE_DEFAULT,
 ) {
   const normalizedSessionId = normalizeSessionId(sessionId);
-  const safeLimit = Math.min(2_000, Math.max(1, Math.floor(Number(limit) || 500)));
+  const safeLimit = Math.min(
+    SESSION_MESSAGES_PAGE_MAX,
+    Math.max(1, Math.floor(Number(limit) || SESSION_MESSAGES_PAGE_DEFAULT)),
+  );
   const db = getSessionMessagesDb();
   const session = db
     .prepare("SELECT session_id FROM session_message_sessions WHERE session_id = ?")
@@ -496,7 +501,7 @@ function deleteSessionMessageRows(
 
 async function ensureDataDir() {
   try {
-    await mkdir(getDataDir(), { recursive: true });
+    await mkdir(getHppDataDir(), { recursive: true });
   } catch {
     // Already exists
   }

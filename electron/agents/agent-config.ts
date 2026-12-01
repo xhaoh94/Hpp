@@ -1,4 +1,3 @@
-import { app } from "electron";
 import { mkdir, readFile, rm, writeFile } from "fs/promises";
 import { dirname, join } from "path";
 import type {
@@ -10,6 +9,7 @@ import type {
 } from "../../src/types/ipc";
 import { createCopiedProviderId, resolveCompatibleProviderEndpoint } from "../../shared/agent-provider-copy";
 import { normalizeSupportedThinkingLevels } from "../../shared/models";
+import { getHppDataDir } from "../utils/hpp-data-dir";
 import { asString, isRecord } from "../utils/unknown-value";
 import { getAgentPluginRegistry } from "./agent-plugin-registry";
 import { queueNamedWrite } from "../utils/write-queue";
@@ -95,13 +95,11 @@ type JsonRecord = Record<string, unknown>;
 const SETTINGS_KEY = "agentConfigs";
 const MODEL_PREFERENCES_KEY = "agentModelPreferences";
 const BUILTIN_EXTENSIONS_KEY = "agentBuiltinExtensions";
-
-function getDataDir() {
-  return join(app.getPath("userData"), "hpp-data");
-}
+/** 插件未声明 authModes 时的兜底鉴权方式。 */
+const DEFAULT_AUTH_MODE: AgentProviderAuthMode = "bearer";
 
 function getSettingsPath() {
-  return join(getDataDir(), "settings.json");
+  return join(getHppDataDir(), "settings.json");
 }
 
 async function readJsonObject(filePath: string): Promise<JsonRecord> {
@@ -114,7 +112,7 @@ async function readJsonObject(filePath: string): Promise<JsonRecord> {
 }
 
 async function writeSettings(settings: JsonRecord) {
-  await mkdir(getDataDir(), { recursive: true });
+  await mkdir(getHppDataDir(), { recursive: true });
   await writeFile(getSettingsPath(), `${JSON.stringify(settings, null, 2)}\n`, "utf8");
 }
 
@@ -170,16 +168,28 @@ function normalizeModel(value: unknown): AgentCustomModelConfig | null {
   };
 }
 
+function getDeclaredAuthModes(configuration: AgentProviderConfiguration): AgentProviderAuthMode[] {
+  return configuration.authModes?.map((option) => option.id) || [DEFAULT_AUTH_MODE];
+}
+
+/** 渠道指定了插件不支持的鉴权方式时，按声明顺序回退。 */
+function resolveProviderAuthMode(
+  configuration: AgentProviderConfiguration,
+  requested?: AgentProviderAuthMode,
+): AgentProviderAuthMode {
+  const declared = getDeclaredAuthModes(configuration);
+  return requested && declared.includes(requested)
+    ? requested
+    : configuration.defaultAuthMode || declared[0] || DEFAULT_AUTH_MODE;
+}
+
 function normalizeProvider(value: unknown, configuration: AgentProviderConfiguration): AgentProviderConfig | null {
   if (!isRecord(value)) return null;
   const providerId = asString(value.providerId);
   if (!providerId) return null;
   const endpoint = asString(value.endpoint);
-  const declaredAuthModes = configuration.authModes?.map((option) => option.id) || ["bearer"];
   const requestedAuthMode = asString(value.authMode) as AgentProviderAuthMode;
-  const authMode = declaredAuthModes.includes(requestedAuthMode)
-    ? requestedAuthMode
-    : configuration.defaultAuthMode || declaredAuthModes[0] || "bearer";
+  const authMode = resolveProviderAuthMode(configuration, requestedAuthMode);
   const models = Array.isArray(value.models)
     ? value.models.map(normalizeModel).filter((model): model is AgentCustomModelConfig => !!model)
     : [];
@@ -519,7 +529,7 @@ function validateProviderConfig(
   if (!configuration.endpoints.some((endpoint) => endpoint.id === provider.endpoint)) {
     throw new Error(`当前插件不支持 Endpoint：${provider.endpoint || "空"}`);
   }
-  const authModes = configuration.authModes?.map((option) => option.id) || ["bearer"];
+  const authModes = getDeclaredAuthModes(configuration);
   if (!authModes.includes(provider.authMode)) {
     throw new Error(`当前插件不支持鉴权方式：${provider.authMode || "空"}`);
   }
@@ -668,10 +678,7 @@ export async function copyAgentProviderConfig(
     if (!endpoint) {
       throw new Error(`目标 Agent 不支持 Endpoint：${sourceProvider.endpoint}`);
     }
-    const targetAuthModes = targetConfiguration.authModes?.map((option) => option.id) || ["bearer"];
-    const authMode = targetAuthModes.includes(sourceProvider.authMode)
-      ? sourceProvider.authMode
-      : targetConfiguration.defaultAuthMode || targetAuthModes[0] || "bearer";
+    const authMode = resolveProviderAuthMode(targetConfiguration, sourceProvider.authMode);
     const copiedProviderId = createCopiedProviderId(
       sourceProvider.providerId,
       targetState.providers.map((provider) => provider.providerId),

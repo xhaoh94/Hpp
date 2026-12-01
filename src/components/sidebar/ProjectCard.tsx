@@ -15,12 +15,13 @@ import { purgeDeletedSessionData } from "@/hooks/useDataPersistence";
 import { hasNoSessionMessages } from "@/lib/session-lifecycle";
 import { discardSessionsCompletely } from "@/lib/session-discard";
 import { calculateVisibleAgentCount } from "@/lib/agent-shortcuts-layout";
+import { collectRunningSubagents } from "@/components/layout/subagentMonitorModel";
 import { isDefaultWorkspaceProject, saveDefaultWorkspacePath } from "@/lib/default-workspace";
 import { shouldCreateSessionDirectly } from "@/lib/new-session-flow";
 import { ProjectEditModal } from "./ProjectEditModal";
 import { NewSessionModal } from "./NewSessionModal";
-import { showAppAlert } from "@/lib/app-dialog";
-import { GitBranch, Pencil, Terminal } from "lucide-react";
+import { showAppAlert, showAppConfirm } from "@/lib/app-dialog";
+import { GitBranch, Pencil, Terminal, Activity } from "lucide-react";
 
 const AGENT_SETTINGS_UPDATED_EVENT = "agent-settings-updated";
 
@@ -300,6 +301,20 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
     e.stopPropagation();
     void (async () => {
       try {
+        // 关闭会话会 dispose worker 并终止后台子 Agent；先让用户知道。
+        const chatState = useChatStore.getState();
+        const sessionMessagesForClose = chatState.activeSessionId === sessionId
+          ? chatState.messages
+          : chatState.sessionMessages[sessionId] || [];
+        const runningBackground = collectRunningSubagents(sessionMessagesForClose)
+          .filter((subagent) => subagent.background === true);
+        if (runningBackground.length > 0) {
+          const confirmed = await showAppConfirm(
+            `该会话还有 ${runningBackground.length} 个后台任务在运行。关闭会话会终止这些任务。`,
+            { title: "关闭会话？", confirmLabel: "关闭并终止", cancelLabel: "取消" },
+          );
+          if (!confirmed) return;
+        }
         const empty = await hasNoSessionMessages(sessionId);
         await SessionCommandCoordinator.closeSession(sessionId);
         if (empty) await discardSessionsCompletely([sessionId]);
@@ -615,6 +630,12 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
               ? getSessionPreviewLabel(firstUserMsg)
               : session.preview || "";
             const tabLabel = tabPreview || session.title;
+            // 后台子任务不阻塞主回合；会话切走后也要能看出它还在跑。
+            // 只读 sessionMessages（非活跃会话的持久化快照），避免侧栏在流式
+            // 输出期间订阅当前会话的 messages 而频繁重渲染。
+            const backgroundRunningCount = collectRunningSubagents(
+              sessionMessages[session.id] || [],
+            ).filter((subagent) => subagent.background === true).length;
             return (
               <div
                 key={session.id}
@@ -648,6 +669,15 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
                     title={`独立工作区：${session.workspace.branch}\n${session.workspace.rootPath}`}
                   >
                     <GitBranch size={11} strokeWidth={2} />
+                  </span>
+                )}
+                {backgroundRunningCount > 0 && (
+                  <span
+                    className="terminal-child-background-badge"
+                    title={`${backgroundRunningCount} 个后台任务运行中`}
+                  >
+                    <Activity size={11} strokeWidth={2} />
+                    {backgroundRunningCount > 1 ? backgroundRunningCount : null}
                   </span>
                 )}
                 {status === "completed" && session.id !== activeSessionId && (

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "../../../src/types/ipc";
 import { OpenCodeAgent } from "./backend";
 
@@ -159,10 +159,12 @@ describe("OpenCode subagent bridge", () => {
     expect(getSubagentEvents(events).at(-1)).toEqual(expect.objectContaining({
       phase: "started",
       state: "running",
+      background: true,
       subagents: [expect.objectContaining({
         id: "ses_background",
         label: "Research",
         status: "running",
+        background: true,
       })],
     }));
 
@@ -188,9 +190,11 @@ describe("OpenCode subagent bridge", () => {
       id: "part_background_task",
       phase: "completed",
       state: "completed",
+      background: true,
       subagents: [expect.objectContaining({
         id: "ses_background",
         status: "completed",
+        background: true,
         message: "Background research complete.",
       })],
     }));
@@ -296,5 +300,61 @@ describe("OpenCode subagent bridge", () => {
       title: "已继续工作",
       subagents: [expect.objectContaining({ id: "ses_existing_child" })],
     }));
+  });
+
+  it("keeps the SSE listener alive for a background task after the parent turn ends", () => {
+    const events: AgentEvent[] = [];
+    const agent = new OpenCodeAgent("hpp-session", (event) => events.push(event as AgentEvent));
+    const internals = agent as unknown as OpenCodeSubagentInternals & {
+      turnActive: boolean;
+      backgroundOnlySse: boolean;
+      clearTurnRuntime: () => void;
+      stopSSEListener: () => void;
+    };
+    internals.sessionId = "ses_parent";
+
+    internals.handleSSEEvent("message.part.updated", {
+      properties: {
+        part: {
+          id: "part_background_keepalive",
+          sessionID: "ses_parent",
+          type: "tool",
+          tool: "task",
+          state: {
+            status: "completed",
+            input: {
+              description: "Research in background",
+              prompt: "Research the issue.",
+              subagent_type: "research",
+              background: true,
+            },
+            output: '<task id="ses_background_keepalive" state="running">Background task started</task>',
+            metadata: {
+              sessionId: "ses_background_keepalive",
+              background: true,
+            },
+            time: { start: 300, end: 320 },
+          },
+        },
+      },
+    });
+
+    const stop = vi.spyOn(internals, "stopSSEListener").mockImplementation(() => {});
+    internals.turnActive = true;
+    internals.clearTurnRuntime();
+
+    // 主回合结束，但后台任务还在跑：不能断 SSE，否则终态永远收不到。
+    expect(internals.backgroundOnlySse).toBe(true);
+    expect(stop).not.toHaveBeenCalled();
+
+    internals.handleSSEEvent("session.status", {
+      properties: {
+        sessionID: "ses_background_keepalive",
+        status: { type: "idle" },
+      },
+    });
+
+    expect(internals.backgroundOnlySse).toBe(false);
+    expect(stop).toHaveBeenCalled();
   });
 });

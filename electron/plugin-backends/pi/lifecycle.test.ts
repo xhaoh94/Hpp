@@ -185,7 +185,12 @@ describe("Pi lifecycle", () => {
     const toolEnd = events.find((event) => event.type === "tool_end");
     expect(toolEnd).toBeDefined();
     expect(toolEnd).not.toHaveProperty("patch");
-    expect(toolEnd?.files).toEqual([{ file: "src/new.ts", label: "new.ts", action: undefined }]);
+    expect(toolEnd?.files).toEqual([{
+      file: "src/new.ts",
+      label: "new.ts",
+      action: undefined,
+      changed: true,
+    }]);
     expect(events).toContainEqual(expect.objectContaining({
       type: "diff_update",
       diffs: [expect.objectContaining({

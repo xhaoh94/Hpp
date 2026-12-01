@@ -93,6 +93,10 @@ export function SubagentMonitorView({
     .map((subagent) => subagent.startedAt)
     .filter((value): value is number => typeof value === "number");
   const totalElapsed = startedAtList.length > 0 ? now - Math.min(...startedAtList) : undefined;
+  const backgroundCount = subagents.filter((subagent) => subagent.background === true).length;
+  const pillLabel = backgroundCount === subagents.length
+    ? `${subagents.length} 个后台任务运行中`
+    : `${subagents.length} 个 Subagent 运行中`;
   const idle = getSubagentIdleMs(selected, now);
   const stalled = isSubagentStalled(selected, now);
 
@@ -107,7 +111,7 @@ export function SubagentMonitorView({
         title="查看 Subagent 运行状态"
       >
         <Activity size={14} />
-        <span>{subagents.length} 个 Subagent 运行中</span>
+        <span>{pillLabel}</span>
         {totalElapsed !== undefined && (
           <span className="subagent-monitor-pill-time">{formatProcessDuration(totalElapsed)}</span>
         )}

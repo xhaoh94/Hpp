@@ -4,7 +4,20 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startOpenAIChatAdapter } from "./openai-anthropic-adapter.mjs";
 
-const SDK_THINKING_LEVELS = new Set(["off", "low", "medium", "high", "xhigh"]);
+// Claude Agent SDK 的 effort 只认 low/medium/high/xhigh/max（见 sdk.d.ts 的 EffortLevel）。
+// Hpp 的档位表更宽（shared/models.ts 的 THINKING_LEVELS），因此不能直接按 SDK 白名单
+// 过滤用户声明的档位：一旦声明的档位全被过滤掉，聊天处就只剩“关闭”，表现为
+// 「配置了极高/最高，聊天处却只有关闭、打不开」。这里保留渠道里声明的档位，
+// 只在真正请求 SDK 时映射到最接近的一档。
+const SDK_EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const HPP_TO_SDK_EFFORT = { minimal: "low", ultra: "max" };
+const toSdkEffort = (level) => {
+  const mapped = HPP_TO_SDK_EFFORT[level] || level;
+  // 自定义档位名（配置里手输的任意字符串）按 medium 处理，避免 SDK 报错。
+  return SDK_EFFORT_LEVELS.has(mapped) ? mapped : "medium";
+};
+const isClaudeThinkingLevel = (level) => typeof level === "string" && (level === "off" || level.trim().length > 0);
+const DEFAULT_THINKING_LEVELS = ["off", "low", "medium", "high", "xhigh", "max"];
 const FORK_DESCRIPTOR_PREFIX = "hpp-claude-fork:v1:";
 
 let sdk;
@@ -44,6 +57,9 @@ const finishManualCompaction = (phase = "completed", detail) => {
   settle?.(phase, detail);
 };
 let lastSettledPromptId = null;
+// 恢复会话时 SDK 可能重放历史帧；记录历史消息 uuid，避免把旧的通知
+// 误判成新的后台完成事件。
+let historicalMessageIds = new Set();
 let subagentPromptScopes = new Map();
 let retiredSubagentKeys = new Set();
 let subagentResultEmittedKeys = new Set();
@@ -213,12 +229,11 @@ const normalizeConfig = (value, preferredProviderId, preferredModelId) => {
 };
 
 const getModels = (provider) => provider.models.map((model) => {
-  // Prefer per-model thinking levels declared in the provider configuration,
-  // intersected with the levels the Claude Agent SDK can actually handle so
-  // a declared level can never fail the SDK_THINKING_LEVELS validation.
+  // 保留渠道配置里声明的档位（含 off），聊天处才能按用户的自定义档位呈现。
+  // 不过滤掉 SDK 不认识的档位，否则「关闭 + 最高」这类组合会退化成只有“关闭”。
   const declaredLevels = Array.isArray(model.supportedThinkingLevels)
     ? model.supportedThinkingLevels.filter((level) =>
-        typeof level === "string" && SDK_THINKING_LEVELS.has(level))
+        typeof level === "string" && isClaudeThinkingLevel(level))
     : [];
   return {
     id: String(model.id || ""),
@@ -228,7 +243,7 @@ const getModels = (provider) => provider.models.map((model) => {
     supportsImages: model.imageInput !== false,
     supportedThinkingLevels: declaredLevels.length > 0
       ? declaredLevels
-      : ["off", "low", "medium", "high", "xhigh"],
+      : DEFAULT_THINKING_LEVELS,
   };
 }).filter((model) => model.id);
 
@@ -290,7 +305,7 @@ const prepareSDKProvider = async (provider) => {
 
 const getThinkingOptions = (level) => level === "off"
   ? { thinking: { type: "disabled" } }
-  : { thinking: { type: "adaptive" }, effort: level };
+  : { thinking: { type: "adaptive" }, effort: toSdkEffort(level) };
 
 const extractText = (message) => {
   const content = asRecord(message).content;
@@ -313,11 +328,13 @@ const extractHistoryText = (rawMessage) => {
 };
 
 const buildHistory = async (sessionId, targetMessageId) => {
+  historicalMessageIds = new Set();
   if (!sessionId) return [];
   try {
     const entries = await sdk.getSessionMessages(sessionId, { dir: projectPath });
     const messages = [];
     for (const entry of entries) {
+      if (entry.uuid) historicalMessageIds.add(String(entry.uuid));
       const role = entry.type === "assistant" ? "assistant" : entry.type === "user" ? "user" : null;
       if (!role) continue;
       const content = extractHistoryText(entry.message);
@@ -646,7 +663,9 @@ const emitSubagentResultWhenAvailable = async (
   status,
   generation = queryGeneration,
   promptId = activePromptId,
-  background = message?.run_in_background === true || message?.background === true,
+  background = message?.run_in_background === true || message?.runInBackground === true
+    || message?.background === true
+    || message?.is_backgrounded === true || message?.isBackgrounded === true,
 ) => {
   const resultText = await readSubagentResult(message, 41);
   const resultKey = String(
@@ -829,6 +848,55 @@ const finishSDKPromptFromResult = () => {
   activePromptId = null;
   resetCommandTracking();
 };
+const TASK_NOTIFICATION_TAG = "<task-notification>";
+
+const parseTaskNotificationIds = (text) => {
+  const ids = [];
+  const pattern = /<task-id>([^<]+)<\/task-id>/g;
+  let match;
+  while ((match = pattern.exec(text))) {
+    const id = match[1].trim();
+    if (id) ids.push(id);
+  }
+  return [...new Set(ids)];
+};
+
+/**
+ * 后台任务完成后，Claude SDK 会拉起一轮 assistant 输出。此时没有用户
+ * prompt，activePromptId 为空；必须先把这轮登记成宿主回合，backend 才会
+ * 转发后续 text_delta / message_end。历史 uuid 只用来排除恢复会话时重放的旧帧。
+ */
+const startHostTurn = (taskIds = []) => {
+  if (activePromptId) {
+    return false;
+  }
+  const id = `host:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  activePromptId = id;
+  send({
+    type: "host_turn_started",
+    id,
+    reason: "subagent_result",
+    taskIds,
+    clientUserMessageId: `host:${id}`,
+  });
+  return true;
+};
+
+/**
+ * 后台任务完成后，Claude SDK 会自己注入 `<task-notification>` 并拉起一轮
+ * assistant 输出。此时没有用户 prompt，activePromptId 为空；必须先把这轮
+ * 登记成宿主回合，backend 才会转发后续 text_delta / message_end。
+ *
+ * 只靠历史 uuid 排除恢复会话时重放的旧帧；不再依赖 result 收尾时序。
+ */
+const maybeStartHostTurnFromTaskNotification = (message) => {
+  if (activePromptId) return false;
+  const text = extractText(message.message);
+  if (!text.includes(TASK_NOTIFICATION_TAG)) return false;
+  const uuid = stringValue(message.uuid);
+  if (uuid && historicalMessageIds.has(uuid)) return false;
+  return startHostTurn(parseTaskNotificationIds(text));
+};
 
 const maybeEmitGuidanceLifecycle = (guidance) => {
   if ((guidance.queued || guidance.started) && !guidance.acceptanceEmitted) {
@@ -891,7 +959,14 @@ const isSubagentTaskMessage = (message) => {
 };
 
 const getSubagentPromptScope = (message) => {
-  const rawBackground = message?.run_in_background === true || message?.background === true;
+  const rawBackground = message?.run_in_background === true
+    || message?.runInBackground === true
+    || message?.background === true
+    // SDK 的 task_started / task_updated 用 is_backgrounded 标记后台任务；
+    // 不认这个字段，主回合结束后监视窗会把仍在跑的任务当成已结束过滤掉。
+    || message?.is_backgrounded === true
+    || message?.isBackgrounded === true
+    || message?.patch?.is_backgrounded === true;
   const key = String(
     message?.agent_id || message?.agentId || message?.task_id || message?.taskId
       || message?.tool_use_id || message?.toolUseId || "",
@@ -910,7 +985,9 @@ const getSubagentPromptScope = (message) => {
 };
 
 const handleSDKResult = async (message, generation = queryGeneration) => {
-  if (generation !== queryGeneration) return;
+  if (generation !== queryGeneration) {
+    return;
+  }
   const promptId = activePromptId;
   recordResultUsage(message);
   const completedSubagents = [...completedSubagentNotifications.values()];
@@ -954,7 +1031,9 @@ const handleSDKResult = async (message, generation = queryGeneration) => {
 };
 
 const handleSDKMessage = async (message, generation = queryGeneration) => {
-  if (generation !== queryGeneration) return;
+  if (generation !== queryGeneration) {
+    return;
+  }
   if (message?.session_id && (message.session_id !== sessionFilePath || deferredFork || isNewSession)) {
     actualSessionId = message.session_id;
     sessionFilePath = actualSessionId;
@@ -969,7 +1048,10 @@ const handleSDKMessage = async (message, generation = queryGeneration) => {
   }
   if (message.type === "stream_event") handleStreamEvent(message);
   else if (message.type === "assistant") handleAssistant(message);
-  else if (message.type === "user") await handleUserToolResults(message, generation);
+  else if (message.type === "user") {
+    maybeStartHostTurnFromTaskNotification(message);
+    await handleUserToolResults(message, generation);
+  }
   else if (message.type === "command_lifecycle") handleCommandLifecycle(message);
   else if (message.type === "system" && ["task_started", "task_notification", "task_progress", "task_completed"].includes(message.subtype)) {
     // 先判 scope（它会登记 background / retired 状态），再按任务类型筛掉非子 Agent 的后台任务。
@@ -1005,6 +1087,13 @@ const handleSDKMessage = async (message, generation = queryGeneration) => {
         promptId: scope.promptId,
       });
       if (scope.background) {
+        // 后台子任务完成就是宿主新回合的起点：主回合已结束时开 host turn，
+        // 否则后续 assistant/text_delta 会被 backend 当成已结束回合的迟到事件丢掉。
+        // 这是 Claude SDK 实际走的 system/task_notification 路径，不是兜底。
+        if (!activePromptId) {
+          const taskId = String(message.task_id || message.taskId || "").trim();
+          startHostTurn(taskId ? [taskId] : []);
+        }
         void emitSubagentResultWhenAvailable(
           message,
           status,
@@ -1403,10 +1492,12 @@ const handleCommand = async (command) => {
         break;
       }
       case "setThinkingLevel":
-        if (activePromptId) throw new Error("SESSION_BUSY");
-        if (!SDK_THINKING_LEVELS.has(command.level)) throw new Error("UNSUPPORTED_THINKING_LEVEL");
+        // 和 setModel 一样只记录、不重建 query：重建会立刻让 CLI 校验模型，
+        // 模型失效（下架/额度耗尽）时启动阶段就变成失败，可这时还没发消息。
+        // 真正的应用统一推迟到下一次 prompt，渠道错误也就能报在聊天里。
+        if (!isClaudeThinkingLevel(command.level)) throw new Error("UNSUPPORTED_THINKING_LEVEL");
+        if (command.level !== thinkingLevel) pendingModelRestart = true;
         thinkingLevel = command.level;
-        await restartQuery();
         send({ type: "thinking_level_changed", id: command.id, level: thinkingLevel });
         break;
       case "compact": {

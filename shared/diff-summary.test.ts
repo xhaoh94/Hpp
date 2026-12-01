@@ -32,7 +32,7 @@ describe("shared diff summary", () => {
         { file: "src/a.ts", action: "edited", additions: 2, changeKey: "a" },
       ],
     }] });
-    expect(result).toEqual([{ file: "src/a.ts", patch: "", additions: 2, deletions: 0, status: "modified" }]);
+    expect(result).toEqual([{ file: "src/a.ts", patch: "", additions: 2, deletions: 0, status: "modified", action: "edited" }]);
   });
 
   it("does not let an inferred status overwrite an explicit lifecycle status", () => {
@@ -73,9 +73,49 @@ describe("shared diff summary", () => {
       ],
     }] });
     expect(result).toEqual([
-      { file: "src/new.ts", patch: "", additions: 0, deletions: 0, status: "added" },
-      { file: "src/other-new.ts", patch: "", additions: 0, deletions: 0, status: "added" },
+      { file: "src/new.ts", patch: "", additions: 0, deletions: 0, status: "added", action: "created" },
+      { file: "src/other-new.ts", patch: "", additions: 0, deletions: 0, status: "added", action: "new" },
     ]);
+  });
+
+  it("keeps a written source file visible even without a patch", () => {
+    // 源码文件被写入工具触碰、但拿不到修改前内容时，不能让它在 diff 面板
+    // 和产物清单里同时消失。这里保留文件行，由 UI 提示无法生成差异。
+    const summary = buildDiffSummary([
+      { file: "src/new.ts", action: "written", additions: 0, deletions: 0, status: "modified" },
+    ]);
+    expect(summary.files).toEqual([{
+      file: "src/new.ts",
+      patches: [],
+      additions: 0,
+      deletions: 0,
+      status: "modified",
+    }]);
+  });
+
+  it("keeps a written file whose action was stripped into a changed marker", () => {
+    // tool_end 事件会把 action/patch 剥离，只留下 changed 标记；它仍然
+    // 是「这个文件被写过」的证据，不能因此从 diff 面板消失。
+    const result = collectProcessDiffs({ entries: [{
+      id: "tool-end",
+      files: [{ file: "src/a.ts", changed: true }],
+    }] });
+    expect(result).toEqual([{
+      file: "src/a.ts",
+      patch: "",
+      additions: 0,
+      deletions: 0,
+      status: "modified",
+      changed: true,
+    }]);
+    expect(buildDiffSummary(result).files.map((file) => file.file)).toEqual(["src/a.ts"]);
+  });
+
+  it("does not turn a written artifact into a diff entry", () => {
+    // 交付物（pdf 等）由产物清单负责，即使没有 patch 也不该占 diff 面板。
+    expect(buildDiffSummary([
+      { file: "report.pdf", action: "written", additions: 0, deletions: 0, status: "modified" },
+    ]).files).toEqual([]);
   });
 
   it("drops read and path-only entries that carry no change", () => {

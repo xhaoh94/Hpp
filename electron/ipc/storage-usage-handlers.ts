@@ -4,6 +4,7 @@ import type { Dirent } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 import type { DiskCleanupResult, DiskUsageCategory, DiskUsageCategoryId, DiskUsageStats } from "../../src/types/ipc";
+import { HPP_DATA_DIR_NAME } from "../utils/user-data-dir";
 
 const CATEGORY_ORDER: DiskUsageCategoryId[] = [
   "conversations",
@@ -54,7 +55,7 @@ const CODEX_IMAGE_TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const classifyFile = (root: string, filePath: string): DiskUsageCategoryId => {
   const parts = relative(root, filePath).split(sep).map((part) => part.toLowerCase());
   const top = parts[0] || "";
-  if (top === "hpp-data") {
+  if (top === HPP_DATA_DIR_NAME) {
     const name = parts[1] || "";
     if (
       name.startsWith("sessionmessages.json") ||
@@ -160,7 +161,7 @@ const inferRuntimeOwnerId = (directoryName: string) => {
 };
 
 async function removeOrphanedAgentRuntimes(dataPath: string) {
-  const hppDataPath = join(dataPath, "hpp-data");
+  const hppDataPath = join(dataPath, HPP_DATA_DIR_NAME);
   const pluginPath = join(hppDataPath, "agent-plugins");
   let installedPluginEntries: Dirent[] = [];
   let dataEntries: Dirent[] = [];
@@ -290,7 +291,7 @@ export async function cleanupDiskData(
   removedFileCount += orphanedRuntimes.fileCount;
 
   const staleFiles = await removeStaleTempFiles(
-    join(dataPath, "hpp-data"),
+    join(dataPath, HPP_DATA_DIR_NAME),
     now - HPP_TEMP_FILE_MAX_AGE_MS,
   );
   removedFileCount += staleFiles.fileCount;

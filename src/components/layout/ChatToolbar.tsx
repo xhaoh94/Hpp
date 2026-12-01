@@ -434,7 +434,7 @@ export function ChatToolbar({
                 <button
                   key={level.id}
                   onClick={() => onSelectThinking(level.id)}
-                  className={`chat-thinking-option ${thinkingLevel === level.id ? "active" : ""}`}
+                  className={`chat-thinking-option ${normalizeThinkingLevelId(thinkingLevel) === level.id ? "active" : ""}`}
                 >
                   {level.label}
                 </button>

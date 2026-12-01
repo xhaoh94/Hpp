@@ -12,6 +12,7 @@ import {
 } from "../../plugin-runtime/subagent-events";
 import { buildDiffsFromToolEvent, isContextCompactionLike, normalizeQuestionProcessEvent, normalizeToolEvent } from "../../plugin-runtime/process-events";
 import { ToolFileDiffFallback } from "../../plugin-runtime/turn-file-diff";
+import type { ReviewBaselineSink } from "../../plugin-runtime/baseline-store";
 import { normalizeOpenCodeSessionDiffResult, normalizeOpenCodeSessionDiffs } from "./session-diff";
 import {
   getOpenCodeProtocol,
@@ -237,6 +238,8 @@ interface OpenCodeSubagentSnapshot {
   message?: string;
   startedAt?: number;
   stopReason?: NativeSubagentStopReason;
+  /** 主回合结束后仍继续运行的后台任务。 */
+  background?: boolean;
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -793,6 +796,8 @@ export class OpenCodeAgent {
   // 消息级 info.tokens 只反映最后一次调用，不能直接用。按 part id 记差值上报。
   private partTokenUsage = new Map<string, { input: number; output: number; cacheInput: number }>();
   private turnActive = false;
+  /** 主回合已结束，但还有后台子任务在跑：SSE 只留给子会话事件。 */
+  private backgroundOnlySse = false;
   private turnRevision = 0;
   private idleObservedWhileWaitingForUI = false;
   private activeClientMessageId: string | null = null;
@@ -807,7 +812,7 @@ export class OpenCodeAgent {
    * 快照按「本轮最早观测」保留，因此同一文件被连续编辑时得到的是累计差异，
    * 与 OpenCode session diff 的语义一致。
    */
-  private readonly toolFileDiffFallback = new ToolFileDiffFallback();
+  private readonly toolFileDiffFallback: ToolFileDiffFallback;
   private activeAssistantMessageId: string | null = null;
   private pendingUIRequests = new Map<string, PendingOpenCodeUIRequest>();
   private guidancePendingResponse = false;
@@ -856,8 +861,13 @@ export class OpenCodeAgent {
    */
   private serverPassword = randomUUID();
 
-  constructor(hppSessionId = "default", emit?: (event: UnknownRecord) => void) {
+  constructor(
+    hppSessionId = "default",
+    emit?: (event: UnknownRecord) => void,
+    baselineSink?: ReviewBaselineSink,
+  ) {
     this.eventBuffer = new AgentEventBuffer(hppSessionId, emit);
+    this.toolFileDiffFallback = new ToolFileDiffFallback(baselineSink);
   }
 
   /** Start opencode serve and wait for it to be ready */
@@ -1309,8 +1319,14 @@ export class OpenCodeAgent {
     this.completedToolParts.clear();
     this.pendingQuestionToolParts.clear();
     this.partTypes.clear();
-    this.openCodeSubagentsByToolCallId.clear();
-    this.openCodeSubagentToolCallIdBySessionId.clear();
+    // 保留还在跑的后台子任务；新回合仍可能收到它们的后续事件。
+    for (const [toolCallId, snapshot] of this.openCodeSubagentsByToolCallId) {
+      if (snapshot.background !== true) {
+        this.openCodeSubagentsByToolCallId.delete(toolCallId);
+        if (snapshot.sessionId) this.openCodeSubagentToolCallIdBySessionId.delete(snapshot.sessionId);
+      }
+    }
+    this.backgroundOnlySse = false;
     this.partTokenUsage.clear();
 
     const configuredEventPaths = this.protocol.eventPaths();
@@ -1491,6 +1507,9 @@ export class OpenCodeAgent {
       const isTrackedSubagent = this.handleOpenCodeSubagentSessionEvent(eventType, props, eventSessionId);
       if (!isTrackedSubagent || !isOpenCodeSubagentInteractionEvent(eventType)) return;
     }
+    // 主回合结束后 SSE 只为后台子任务保留：子会话事件已经在上面处理，
+    // 父会话的正文/工具/状态不能再走下面的回合逻辑。
+    if (!this.turnActive && this.backgroundOnlySse) return;
     if (eventType === "session.compacted") {
       // v2 的压缩结束（session.compaction.ended / failed）走这里：
       // 失败会带上 { type, message }，必须一起收尾，否则那条分隔线会一直转。
@@ -2032,6 +2051,7 @@ export class OpenCodeAgent {
       message: errorMessage || resultMessage || previous?.message,
       startedAt: getOpenCodePartTime(part, "start") ?? previous?.startedAt,
       stopReason: stopReason || previous?.stopReason,
+      background: background || previous?.background === true,
       ...(usage ? { usage } : {}),
     };
 
@@ -2098,7 +2118,20 @@ export class OpenCodeAgent {
     const next = { ...previous, status, message: message || previous.message };
     this.openCodeSubagentsByToolCallId.set(toolCallId, next);
     this.emitOpenCodeSubagentSnapshot(next, isTerminalOpenCodeSubagentStatus(status) ? Date.now() : undefined);
+    this.maybeStopBackgroundSseAfterTerminal();
     return true;
+  }
+
+  /** 后台任务全部到终态后，收掉仅为它们保留的 SSE 监听。 */
+  private maybeStopBackgroundSseAfterTerminal() {
+    if (!this.backgroundOnlySse) return;
+    const hasRunning = [...this.openCodeSubagentsByToolCallId.values()]
+      .some((snapshot) => snapshot.background === true && !isTerminalOpenCodeSubagentStatus(snapshot.status));
+    if (hasRunning) return;
+    this.backgroundOnlySse = false;
+    this.stopSSEListener();
+    this.openCodeSubagentsByToolCallId.clear();
+    this.openCodeSubagentToolCallIdBySessionId.clear();
   }
 
   private emitOpenCodeSubagentSnapshot(snapshot: OpenCodeSubagentSnapshot, completedAt?: number) {
@@ -2133,6 +2166,8 @@ export class OpenCodeAgent {
         model: snapshot.model,
         message: snapshot.message,
         stopReason: snapshot.stopReason,
+        // 监视窗按子任务项判断「主回合结束后是否仍在运行」。
+        ...(snapshot.background === true ? { background: true } : {}),
         ...(snapshot.usage ? { usage: snapshot.usage } : {}),
       }],
       timestamp: snapshot.startedAt,
@@ -2141,6 +2176,7 @@ export class OpenCodeAgent {
       agentThreadId: snapshot.sessionId,
       receiverThreadIds: snapshot.sessionId ? [snapshot.sessionId] : undefined,
       stopReason: snapshot.stopReason,
+      ...(snapshot.background === true ? { background: true } : {}),
       source: "opencode",
     });
   }
@@ -2151,7 +2187,14 @@ export class OpenCodeAgent {
 
   private clearTurnRuntime() {
     this.turnActive = false;
-    this.stopSSEListener();
+    // 还有后台子任务在跑：保留 SSE 监听，等子会话的终态事件到达后再收尾。
+    // 否则监视窗会永远停在「运行中」，直到下一次发消息重开 SSE。
+    const runningBackground = [...this.openCodeSubagentsByToolCallId.values()]
+      .some((snapshot) => snapshot.background === true && !isTerminalOpenCodeSubagentStatus(snapshot.status));
+    this.backgroundOnlySse = runningBackground;
+    if (!runningBackground) {
+      this.stopSSEListener();
+    }
     this.toolFileDiffFallback.reset();
     this.sseBuffer = "";
     this.streamedContent = false;
@@ -2159,8 +2202,17 @@ export class OpenCodeAgent {
     this.completedToolParts.clear();
     this.pendingQuestionToolParts.clear();
     this.pendingUIRequests.clear();
-    this.openCodeSubagentsByToolCallId.clear();
-    this.openCodeSubagentToolCallIdBySessionId.clear();
+    if (runningBackground) {
+      for (const [toolCallId, snapshot] of this.openCodeSubagentsByToolCallId) {
+        if (snapshot.background !== true) {
+          this.openCodeSubagentsByToolCallId.delete(toolCallId);
+          if (snapshot.sessionId) this.openCodeSubagentToolCallIdBySessionId.delete(snapshot.sessionId);
+        }
+      }
+    } else {
+      this.openCodeSubagentsByToolCallId.clear();
+      this.openCodeSubagentToolCallIdBySessionId.clear();
+    }
     this.guidancePendingResponse = false;
     this.guidanceUserMessageId = null;
     this.compactionMessageIds.clear();

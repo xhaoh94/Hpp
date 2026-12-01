@@ -41,6 +41,7 @@ import type {
   ReviewUndoState,
   ReviewUndoTarget,
 } from "../../shared/review-undo";
+import type { ReviewBaselineReader } from "../plugin-runtime/baseline-store";
 import {
   defaultRunGitApply,
   getFailureDetail,
@@ -48,14 +49,12 @@ import {
 } from "./reverse-apply-patches";
 
 // 推导逻辑变化时必须 +1：prepareLocked 命中旧缓存会直接返回结果，不重算。
-const MANIFEST_VERSION = 2;
+// v3：撤销改为只信任工具执行前的字节快照，不再从补丁反向推导。
+const MANIFEST_VERSION = 3;
 const MAX_REVIEW_FILES = 500;
 const MAX_PATCH_BYTES = 20 * 1024 * 1024;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
-const PATCH_BINARY = /^(?:GIT binary patch|Binary files\s)/m;
-const PATCH_RENAME_OR_COPY = /^(?:rename|copy) (?:from|to)\s|^similarity index\s/m;
-const PATCH_MODE_ONLY = /^(?:old mode|new mode)\s/m;
-const HUNK_HEADER = /^@@\s/m;
+const SHA256_PATTERN = /^[a-f\d]{64}$/;
 
 type Snapshot = {
   exists: boolean;
@@ -111,6 +110,8 @@ type ReviewManifest = {
 type ReviewUndoServiceOptions = {
   stateRoot: string;
   backupRoot: string;
+  /** 修改前内容快照库；缺失时所有文件都会被判定为不可撤销。 */
+  baselines?: ReviewBaselineReader;
   runGitApply?: RunGitApply;
 };
 
@@ -240,175 +241,21 @@ const readMaterializedSnapshot = (root: string, relativePath: string): Snapshot 
   return snapshot;
 };
 
-const decodeGitQuotedPath = (value: string) => {
-  const trimmed = value.trim();
-  if (!trimmed.startsWith('"')) return trimmed.split("\t", 1)[0];
-  const bytes: number[] = [];
-  for (let index = 1; index < trimmed.length; index += 1) {
-    const char = trimmed[index];
-    if (char === '"') return Buffer.from(bytes).toString("utf8");
-    if (char !== "\\") {
-      bytes.push(...Buffer.from(char));
-      continue;
-    }
-    index += 1;
-    const escaped = trimmed[index];
-    if (escaped === undefined) break;
-    const escapes: Record<string, number> = {
-      a: 7,
-      b: 8,
-      t: 9,
-      n: 10,
-      v: 11,
-      f: 12,
-      r: 13,
-      '"': 34,
-      "\\": 92,
-    };
-    if (escaped in escapes) {
-      bytes.push(escapes[escaped]);
-      continue;
-    }
-    if (/[0-7]/.test(escaped)) {
-      let octal = escaped;
-      while (octal.length < 3 && /[0-7]/.test(trimmed[index + 1] || "")) {
-        index += 1;
-        octal += trimmed[index];
-      }
-      bytes.push(Number.parseInt(octal, 8));
-      continue;
-    }
-    bytes.push(...Buffer.from(escaped));
-  }
-  throw new Error("补丁路径引号不完整");
-};
-
-const normalizePatchHeaderPath = (
-  value: string,
-  projectPath: string,
-  expectedRelativePath: string,
-) => {
-  if (value === "/dev/null") return "/dev/null";
-  let candidate = normalizeSlashes(value);
-  if (/^[ab]\//.test(candidate)) candidate = candidate.slice(2);
-  if (candidate.startsWith("./")) candidate = candidate.slice(2);
-  if (isAbsolute(candidate)) candidate = normalizeSlashes(relative(projectPath, candidate));
-  const expected = normalizeSlashes(expectedRelativePath);
-  const matches = process.platform === "win32"
-    ? candidate.toLowerCase() === expected.toLowerCase()
-    : candidate === expected;
-  if (!matches) throw new Error("补丁包含目标文件之外的路径");
-  return candidate;
-};
-
-const normalizePatchForFile = (
-  patch: string,
-  projectPath: string,
-  relativePath: string,
-  status: string | undefined,
-  statusExplicit: boolean,
-  currentExists: boolean,
-) => {
-  // 尾部只能去掉换行符本身：CRLF 文件补丁最后一行的 \r 是内容，
-  // trimEnd 会把它当空白剥掉，git apply 从此对不上磁盘。
-  const trimmed = patch.replace(/\n+$/, "");
-  if (!trimmed) throw new Error("补丁内容为空");
-  if (Buffer.byteLength(trimmed, "utf8") > MAX_PATCH_BYTES) throw new Error("补丁过大");
-  if (PATCH_BINARY.test(trimmed)) throw new Error("二进制补丁不支持审核撤销");
-  if (PATCH_RENAME_OR_COPY.test(trimmed)) throw new Error("重命名或复制补丁不支持单文件撤销");
-  if (PATCH_MODE_ONLY.test(trimmed)) throw new Error("文件模式补丁不支持内容撤销");
-
-  const lines = trimmed.split("\n");
-  const sections = lines.filter((line) => line.startsWith("diff --git ")).length;
-  if (sections > 1) throw new Error("一个补丁包含多个文件，无法安全执行单文件撤销");
-
-  const oldHeaders = lines.filter((line) => /^---\s/.test(line));
-  const newHeaders = lines.filter((line) => /^\+\+\+\s/.test(line));
-  const hunks = parsePatchHunks(trimmed);
-  const metadataAddsEmptyFile = lines.some((line) => /^new file mode\s/.test(line));
-  const metadataDeletesEmptyFile = lines.some((line) => /^deleted file mode\s/.test(line));
-  if (hunks.length === 0 || !HUNK_HEADER.test(trimmed)) {
-    if (metadataAddsEmptyFile === metadataDeletesEmptyFile || sections !== 1) {
-      throw new Error("补丁没有可撤销的文本 hunk");
-    }
-    const diffHeader = lines.find((line) => line.startsWith("diff --git ")) || "";
-    const safeRelativePath = normalizeSlashes(relativePath);
-    const rawExpectedHeader = `diff --git a/${safeRelativePath} b/${safeRelativePath}`;
-    const expectedHeader = `diff --git ${formatGitPatchPath(`a/${safeRelativePath}`)} ${formatGitPatchPath(`b/${safeRelativePath}`)}`;
-    if (diffHeader !== rawExpectedHeader && diffHeader !== expectedHeader) {
-      throw new Error("补丁包含目标文件之外的路径");
-    }
-    const modeLine = lines.find((line) =>
-      metadataAddsEmptyFile ? /^new file mode\s/.test(line) : /^deleted file mode\s/.test(line)
-    );
-    if (!modeLine || !/^(?:new file mode|deleted file mode) 100(?:644|755)$/.test(modeLine)) {
-      throw new Error("空文件补丁包含不支持的文件模式");
-    }
-    return [
-      expectedHeader,
-      modeLine,
-      metadataAddsEmptyFile ? "index 0000000..e69de29" : "index e69de29..0000000",
-    ].join("\n");
-  }
-
-  let oldPath: string;
-  let newPath: string;
-  if (oldHeaders.length === 0 && newHeaders.length === 0) {
-    const normalizedStatus = normalizeStatus(status);
-    const looksLikeWholeFileAdd = hunks.every((hunk) =>
-      hunk.oldStart === 0
-      && hunk.oldCount === 0
-      && hunk.rows.every((row) => row.type === "add")
-    );
-    if (looksLikeWholeFileAdd && !(statusExplicit && normalizedStatus === "added")) {
-      throw new Error("无文件头的纯新增补丁无法确认文件原本是否存在，已禁用撤销");
-    }
-    const looksLikeWholeFileDelete = hunks.every((hunk) =>
-      hunk.newStart === 0
-      && hunk.newCount === 0
-      && hunk.rows.every((row) => row.type === "del")
-    );
-    if (looksLikeWholeFileDelete && !currentExists && !(statusExplicit && normalizedStatus === "deleted")) {
-      throw new Error("无文件头的纯删除补丁无法确认文件原本是否存在，已禁用撤销");
-    }
-    const createsFile = statusExplicit && normalizedStatus === "added";
-    const deletesFile = statusExplicit && normalizedStatus === "deleted";
-    oldPath = createsFile ? "/dev/null" : `a/${normalizeSlashes(relativePath)}`;
-    newPath = deletesFile ? "/dev/null" : `b/${normalizeSlashes(relativePath)}`;
-  } else {
-    if (oldHeaders.length !== 1 || newHeaders.length !== 1) {
-      throw new Error("补丁文件头不完整或包含多个文件");
-    }
-    oldPath = decodeGitQuotedPath(oldHeaders[0].slice(4));
-    newPath = decodeGitQuotedPath(newHeaders[0].slice(4));
-    normalizePatchHeaderPath(oldPath, projectPath, relativePath);
-    normalizePatchHeaderPath(newPath, projectPath, relativePath);
-    if (oldPath === "/dev/null" && newPath === "/dev/null") {
-      throw new Error("补丁文件头无效");
-    }
-  }
-
-  const firstHunk = lines.findIndex((line) => line.startsWith("@@"));
-  const body = lines.slice(firstHunk);
-  const safeRelativePath = normalizeSlashes(relativePath);
-  const fileModeLine = lines.slice(0, firstHunk).find((line) =>
-    /^(?:new file mode|deleted file mode) 100(?:644|755)$/.test(line)
-  );
-  return [
-    `diff --git ${formatGitPatchPath(`a/${safeRelativePath}`)} ${formatGitPatchPath(`b/${safeRelativePath}`)}`,
-    ...(fileModeLine ? [fileModeLine] : []),
-    `--- ${oldPath === "/dev/null" ? oldPath : formatGitPatchPath(`a/${safeRelativePath}`)}`,
-    `+++ ${newPath === "/dev/null" ? newPath : formatGitPatchPath(`b/${safeRelativePath}`)}`,
-    ...body,
-  ].join("\n");
-};
+const missingSnapshot = (): Snapshot => ({
+  exists: false,
+  content: null,
+  mode: 0,
+  hash: snapshotHash(false, null, 0),
+});
 
 const generateCanonicalPatch = (
   relativePath: string,
   baseline: Snapshot,
   current: Snapshot,
 ) => {
-  if (baseline.hash === current.hash) return "";
+  // 内容相同即视为无差异。mode 在 Windows 上并不可靠（chmod 不保证返回
+  // 与 POSIX 位一致），不能让它把「已完全撤销」误判成「无法生成差异」。
+  if (baseline.hash === current.hash || snapshotContentEquals(baseline, current)) return "";
   const root = mkdtempSync(join(tmpdir(), "hpp-review-diff-"));
   try {
     const oldRoot = join(root, "old");
@@ -456,7 +303,9 @@ const generateCanonicalPatch = (
         : [];
     const body = firstHunk >= 0 ? lines.slice(firstHunk) : [];
     if (body.length === 0 && metadata.length === 0) {
-      throw new Error("无法生成文本内容差异");
+      throw new Error(
+        `无法生成文本内容差异（${relativePath}：baseline=${baseline.exists ? "exists" : "missing"}，current=${current.exists ? "exists" : "missing"}）`,
+      );
     }
     return [
       `diff --git ${formatGitPatchPath(`a/${safeRelativePath}`)} ${formatGitPatchPath(`b/${safeRelativePath}`)}`,
@@ -500,6 +349,9 @@ const applyPatchToSnapshot = (
 };
 
 const snapshotEquals = (left: Snapshot, right: Snapshot) => left.hash === right.hash;
+
+const snapshotContentEquals = (left: Snapshot, right: Snapshot) =>
+  !!left.content && !!right.content && hashBytes(left.content) === hashBytes(right.content);
 
 const writeSnapshotAtomic = (
   filePath: string,
@@ -551,12 +403,14 @@ const writeSnapshotAtomic = (
 export class ReviewUndoService {
   private readonly stateRoot: string;
   private readonly backupRoot: string;
+  private readonly baselines?: ReviewBaselineReader;
   private readonly runGitApply: RunGitApply;
   private readonly queues = new Map<string, Promise<void>>();
 
   constructor(options: ReviewUndoServiceOptions) {
     this.stateRoot = options.stateRoot;
     this.backupRoot = options.backupRoot;
+    this.baselines = options.baselines;
     this.runGitApply = options.runGitApply || defaultRunGitApply;
   }
 
@@ -688,6 +542,7 @@ export class ReviewUndoService {
         source,
         index,
       ));
+      this.markRenamePairs(tempStateDir, projectPath, files);
       const now = Date.now();
       const manifest: ReviewManifest = {
         schemaVersion: MANIFEST_VERSION,
@@ -723,7 +578,9 @@ export class ReviewUndoService {
     const grouped = new Map<string, ReviewUndoSourceFile & { relativePath: string }>();
     for (const source of files) {
       if (!source || typeof source.file !== "string" || !source.file.trim()) continue;
-      const resolved = this.resolveTarget(projectPath, source.file, false);
+      // 允许文件（甚至父目录）已不存在：新整理的 diff 清单会把「被写入过但
+      // 随后被删除」的源码文件带进来，不能因为一个文件缺失就让整次准备失败。
+      const resolved = this.resolveTarget(projectPath, source.file, true);
       const key = process.platform === "win32" ? resolved.relativePath.toLowerCase() : resolved.relativePath;
       const existing = grouped.get(key);
       const patches = Array.isArray(source.patches)
@@ -735,12 +592,14 @@ export class ReviewUndoService {
         }
         if (source.status) existing.status = source.status;
         if (source.statusExplicit) existing.statusExplicit = true;
+        if (source.baselineRef) existing.baselineRef = source.baselineRef;
       } else {
         grouped.set(key, {
           file: source.file,
           patches: [...new Set(patches)],
           status: source.status,
           statusExplicit: source.statusExplicit === true,
+          ...(source.baselineRef ? { baselineRef: source.baselineRef } : {}),
           relativePath: resolved.relativePath,
         });
       }
@@ -763,76 +622,82 @@ export class ReviewUndoService {
       supported: false,
     };
     try {
-      if (source.patches.length === 0) {
-        // provider 只回报了文件路径与增删计数却没给补丁时，后端本应在工具执行前
-        // 抓快照、执行后自算差异。走到这里说明兜底也没算出补丁（例如文件是二进制、
-        // 过大，或 provider 未流式下发 pending 状态导致快照抓晚了），只能诚实拒绝。
-        throw new Error("当前变更没有文本补丁，且无法从磁盘内容推导出差异");
+      // 撤销只信任工具执行前抓到的字节快照。provider 补丁可能过期、被截断，
+      // 或者上下文与当前磁盘不一致；从它反向推导「修改前内容」是过去
+      // 「无法安全撤销」的主要来源，这里不再使用 patches。
+      const ref = source.baselineRef;
+      if (!ref) {
+        throw new Error("该文件没有可信的修改前快照");
       }
+      if (
+        (ref.before !== null && !SHA256_PATTERN.test(ref.before))
+        || (ref.after !== null && !SHA256_PATTERN.test(ref.after))
+      ) {
+        throw new Error("修改前快照标识无效");
+      }
+
       const target = this.resolveTarget(projectPath, source.relativePath, true);
       const current = readSnapshot(target.filePath);
-      const normalized = source.patches.map((patch) => normalizePatchForFile(
-        patch,
-        projectPath,
-        source.relativePath,
-        source.status,
-        source.statusExplicit === true,
-        current.exists,
-      ));
-
-      const worktree = mkdtempSync(join(tmpdir(), "hpp-review-baseline-"));
-      let baseline: Snapshot;
-      let replayed: Snapshot;
-      const selected = new Set<number>();
-      try {
-        materializeSnapshot(worktree, source.relativePath, current);
-        // 记录每份补丁被拒的真实原因。空泛的「不匹配」对排查毫无帮助，
-        // 必须把 git apply 的 stderr 带出来，否则只能靠猜。
-        const rejections: string[] = [];
-        for (let patchIndex = normalized.length - 1; patchIndex >= 0; patchIndex -= 1) {
-          const candidate = readMaterializedSnapshot(worktree, source.relativePath);
-          const forward = this.runGitApply(worktree, normalized[patchIndex], false);
-          if (!forward.error && forward.status === 0) {
-            // 当前处于这份 patch 的旧侧，说明其效果已被较新的累计快照逆向覆盖。
-            // 恢复探测前快照并跳过，避免旧 patch 在重复文本处误反向应用。
-            materializeSnapshot(worktree, source.relativePath, candidate);
-            rejections.push(`补丁 #${patchIndex + 1} 正向可应用（文件尚未包含这份改动）`);
-            continue;
+      const currentDigest = current.exists ? hashBytes(current.content as Buffer) : null;
+      // after 是本轮结束时磁盘内容的指纹。不一致说明该轮之后文件又被修改过，
+      // 此时撤销会把后续改动一并回退，必须拒绝。
+      if (currentDigest !== ref.after) {
+        // 例外：文件已经回到本轮起点（同一轮内改了又改回）。这时没有净改动，
+        // 残留的 diff 卡片不应让撤销报「之后又被修改」。
+        const backAtBaseline = (() => {
+          if (ref.before === null) return !current.exists;
+          if (!current.exists || !this.baselines) return false;
+          try {
+            return hashBytes(this.baselines.get(ref.before)) === currentDigest;
+          } catch {
+            return false;
           }
-          const reverse = this.runGitApply(worktree, normalized[patchIndex], true);
-          if (!reverse.error && reverse.status === 0) {
-            selected.add(patchIndex);
-            continue;
-          }
-          rejections.push(`补丁 #${patchIndex + 1} 正反向均失败：${getFailureDetail(reverse)}`);
+        })();
+        if (!backAtBaseline) {
+          throw new Error("文件在此次审核之后又被修改（可能来自格式化或脚本），已停止撤销");
         }
-        if (selected.size === 0) {
-          const detail = rejections.length > 0 ? `（${rejections.join("；")}）` : "";
-          throw new Error(`当前文件与补丁不匹配，无法安全推导修改前内容${detail}`);
+        const baselineFile = current.exists ? `baseline/${index}.bin` : undefined;
+        if (baselineFile && current.content) {
+          writeFileDurably(join(stateDir, baselineFile), current.content);
         }
-        baseline = readMaterializedSnapshot(worktree, source.relativePath);
-        for (let patchIndex = 0; patchIndex < normalized.length; patchIndex += 1) {
-          if (!selected.has(patchIndex)) continue;
-          const result = this.runGitApply(worktree, normalized[patchIndex], false);
-          if (result.error || result.status !== 0) {
-            throw new Error(`补丁日志无法从推导基线重放：${getFailureDetail(result)}`);
-          }
-        }
-        replayed = readMaterializedSnapshot(worktree, source.relativePath);
-      } finally {
-        rmSync(worktree, { recursive: true, force: true });
+        return {
+          ...base,
+          supported: true,
+          baseline: toStoredSnapshot(current, baselineFile),
+          expected: toStoredSnapshot(current),
+        };
       }
 
-      if (!snapshotEquals(replayed, current)) {
-        throw new Error("补丁日志不是可验证的增量或累计快照，已禁用撤销");
+      let baseline: Snapshot;
+      if (ref.before === null) {
+        baseline = missingSnapshot();
+      } else {
+        if (!this.baselines) throw new Error("撤销快照存储不可用");
+        const content = this.baselines.get(ref.before);
+        // 快照里记录了修改前的权限位；删除文件后 current 不存在，不能再用
+        // current.mode 兜底，否则可执行文件会以 0644 恢复。
+        const refMode = typeof ref.beforeMode === "number"
+          && Number.isInteger(ref.beforeMode)
+          && ref.beforeMode >= 0
+          && ref.beforeMode <= 0o777
+          ? ref.beforeMode
+          : undefined;
+        const mode = refMode ?? (current.exists ? current.mode : 0o644);
+        baseline = {
+          exists: true,
+          content,
+          mode,
+          hash: snapshotHash(true, content, mode),
+        };
+      }
+      // 内容没有变化（只有 mode 之类元数据差异）时不生成空补丁，
+      // 直接让基线等于当前快照，buildState 会显示为「已撤销」。
+      if (baseline.exists && current.exists && snapshotContentEquals(baseline, current)) {
+        baseline = current;
       }
 
       const baselineFile = baseline.exists ? `baseline/${index}.bin` : undefined;
       if (baselineFile) writeFileDurably(join(stateDir, baselineFile), baseline.content as Buffer);
-      const canonicalPatch = generateCanonicalPatch(source.relativePath, baseline, current);
-      if (!canonicalPatch.trim() && baseline.hash !== current.hash) {
-        throw new Error("变更只包含不受支持的文件元数据");
-      }
       return {
         ...base,
         supported: true,
@@ -841,6 +706,44 @@ export class ReviewUndoService {
       };
     } catch (error) {
       return { ...base, error: this.errorMessage(error) };
+    }
+  }
+
+  /**
+   * 工具把 a 重命名为 b 时，b 在快照里表现为「原本不存在的新增文件」。
+   * 单独撤销 b 只会删除它，而 a 已经被移走——内容就丢了。这里把内容相同的
+   * added/deleted 配对识别出来，禁用新增文件的单独撤销（保守但不会丢数据）。
+   */
+  private markRenamePairs(stateDir: string, projectPath: string, files: ManifestFile[]) {
+    const deleted = files.filter((file) =>
+      file.supported && file.baseline?.exists === true && file.expected?.exists === false
+    );
+    if (deleted.length === 0) return;
+    const deletedByHash = new Map<string, ManifestFile>();
+    for (const file of deleted) {
+      try {
+        const snapshot = storedSnapshotContent(stateDir, file.baseline as StoredSnapshot);
+        if (snapshot.content) deletedByHash.set(hashBytes(snapshot.content), file);
+      } catch {
+        // 基线不可读时无法判断，保持原有判定。
+      }
+    }
+    if (deletedByHash.size === 0) return;
+    for (const file of files) {
+      if (!file.supported || !file.baseline || file.baseline.exists || file.expected?.exists !== true) {
+        continue;
+      }
+      try {
+        const target = this.resolveTarget(projectPath, file.relativePath, true);
+        const current = readSnapshot(target.filePath);
+        if (!current.exists || !current.content) continue;
+        const match = deletedByHash.get(hashBytes(current.content as Buffer));
+        if (!match) continue;
+        file.supported = false;
+        file.error = `检测到与 ${match.sourceFile} 的重命名关系，无法单独撤销，避免内容丢失`;
+      } catch {
+        // 读不到当前内容时保持原有判定。
+      }
     }
   }
 
@@ -867,7 +770,7 @@ export class ReviewUndoService {
       const baseline = storedSnapshotContent(stateDir, file.baseline);
       const patch = generateCanonicalPatch(file.relativePath, baseline, current);
       const counts = countPatchChanges(patch);
-      const reverted = baseline.hash === current.hash;
+      const reverted = snapshotEquals(baseline, current) || snapshotContentEquals(baseline, current);
       const status: ReviewUndoFileStatus = !baseline.exists && current.exists
         ? "added"
         : baseline.exists && !current.exists
@@ -1003,7 +906,14 @@ export class ReviewUndoService {
         this.assertCurrentSnapshot(manifest.projectPath, change.file.relativePath, change.before);
         writeSnapshotAtomic(change.targetPath, change.after, change.before.hash);
         const actual = readSnapshot(change.targetPath);
-        if (actual.hash !== change.after.hash) throw new Error(`${change.file.relativePath} 写回校验失败`);
+        if (!snapshotEquals(actual, change.after)) {
+          // 内容一致但 mode 不同：Windows 的 chmod 不保证返回与 POSIX 位一致。
+          // 以磁盘实际快照为准，保证后续写回校验与 manifest 的 hash 自洽。
+          if (!snapshotContentEquals(actual, change.after)) {
+            throw new Error(`${change.file.relativePath} 写回校验失败`);
+          }
+          change.after = actual;
+        }
         written.push(change);
       }
     } catch (error) {
@@ -1097,17 +1007,25 @@ export class ReviewUndoService {
       const target = this.resolveTarget(manifest.projectPath, file.relativePath, true);
       const current = readSnapshot(target.filePath);
       if (current.hash === entry.after.hash) continue;
+      const after = storedSnapshotContent(stateDir, entry.after);
+      // mode 在 Windows 上不可靠：内容已经写回成功但 hash（含 mode）不一致时，
+      // 应视为已完成，而不是判成「外部修改」把事务永久卡死。
+      if (snapshotContentEquals(current, after)) continue;
       if (current.hash !== entry.before.hash) {
         throw new Error(`${file.relativePath} 在撤销事务恢复期间被外部修改，已停止自动恢复`);
       }
-      const after = storedSnapshotContent(stateDir, entry.after);
       writeSnapshotAtomic(target.filePath, after, entry.before.hash);
     }
     for (const entry of pending.files) {
+      // 以磁盘实际状态为准：写回时 chmod 在 Windows 上可能与预期 mode 不同，
+      // 继续沿用计划快照的 hash 会让下一次 buildState 误判为外部修改。
+      const file = manifest.files[entry.fileIndex];
+      const target = this.resolveTarget(manifest.projectPath, file.relativePath, true);
+      const actual = readSnapshot(target.filePath);
       manifest.files[entry.fileIndex].expected = {
-        exists: entry.after.exists,
-        hash: entry.after.hash,
-        mode: entry.after.mode,
+        exists: actual.exists,
+        hash: actual.hash,
+        mode: actual.mode,
       };
     }
     manifest.version = pending.targetVersion;

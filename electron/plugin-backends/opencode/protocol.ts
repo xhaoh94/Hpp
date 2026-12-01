@@ -14,6 +14,9 @@ import type { UnknownRecord } from "../../../src/types/ipc";
  * 路径都返回候选列表：V2 以 `/api/...` 为首选，遇到 404/405 时回退到 V1 路径。
  * OpenCode 2.0 的 spec 仍在演进，回退让个别端点改名时不至于整条链路失败。
  */
+/** 2.x 的 message 列表默认只返回一页，显式要最新一页时用这个条数。 */
+const MESSAGE_PAGE_LIMIT = 200;
+
 export type OpenCodeProtocolId = "v1" | "v2";
 
 export interface NormalizedOpenCodeEvent {
@@ -517,7 +520,7 @@ const v2Protocol: OpenCodeProtocol = {
   // 2.x 的 message 列表默认只给一页（最旧的），显式要最新一页：
   // diff 回读和「无流式输出」兜底都只看最近的 assistant 消息。
   messagesPaths: (sessionId) => withFallback(
-    `/api/session/${sessionId}/message?limit=200&order=desc`,
+    `/api/session/${sessionId}/message?limit=${MESSAGE_PAGE_LIMIT}&order=desc`,
     `/session/${sessionId}/message`,
   ),
   // 2.x 没有 abort，只有 interrupt。

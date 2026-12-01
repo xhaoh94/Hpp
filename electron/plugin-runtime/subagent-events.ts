@@ -29,6 +29,8 @@ export interface NativeSubagentSnapshot {
   stopReason?: NativeSubagentStopReason;
   startedAt?: number;
   background?: boolean;
+  /** 后端真实 task id；界面停止/续聊用。不要拿它当稳定的子任务 id。 */
+  taskId?: string;
   usage?: NativeSubagentUsage;
 }
 
@@ -135,14 +137,20 @@ export function buildNativeSubagentEvent(
       prompt: snapshot.prompt,
       ...(snapshot.title ? { title: snapshot.title } : {}),
       stopReason: snapshot.stopReason,
+      ...(snapshot.taskId ? { taskId: snapshot.taskId } : {}),
+      ...(snapshot.startedAt ? { startedAt: snapshot.startedAt } : {}),
+      ...(terminal && completedAt ? { completedAt } : {}),
+      // 子任务项也要带 background：监视窗按子任务项判断「主回合结束后是否
+      // 仍在运行」，只放事件顶层会被 getEffectiveProcessSubagents 过滤掉。
+      ...(snapshot.background === true ? { background: true } : {}),
       ...(snapshot.usage ? { usage: snapshot.usage } : {}),
     }],
     timestamp: snapshot.startedAt,
     startedAt: snapshot.startedAt,
     completedAt: terminal ? completedAt : undefined,
     ...(snapshot.background === true ? { background: true } : {}),
-    agentThreadId: snapshot.subagentId,
-    receiverThreadIds: [snapshot.subagentId],
+    agentThreadId: snapshot.taskId || snapshot.subagentId,
+    receiverThreadIds: [snapshot.taskId || snapshot.subagentId],
     source,
   };
 }

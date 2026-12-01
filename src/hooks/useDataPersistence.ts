@@ -988,10 +988,11 @@ export function selectSessionModel(sessionId: string, models: ModelInfo[]): Mode
   const chatState = useChatStore.getState();
 
   const persisted = getSessionModel(sessionId);
-  const persistedMatch = persisted
-    ? models.find(m => m.id === persisted.id && m.provider === persisted.provider)
-    : undefined;
-  if (persistedMatch) return persistedMatch;
+  if (persisted) {
+    // 会话已经有明确选择时只认它本身：模型被下架/渠道被删也不自动换到
+    // 目录里的其他模型，工具栏保持用户原来的选择，发消息时由后端如实报错。
+    return models.find(m => m.id === persisted.id && m.provider === persisted.provider) ?? null;
+  }
 
   const currentModel = chatState.currentModel;
   const currentMatch = currentModel

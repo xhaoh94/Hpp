@@ -1,7 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
-import { app } from "electron";
+
+import { getHppDataDir } from "../utils/hpp-data-dir";
 
 /**
  * safeStorage 不可用时的本地加密兜底。
@@ -17,7 +18,7 @@ const KEY_BYTES = 32;
 const IV_BYTES = 12;
 
 function keyFilePath(): string {
-  return join(app.getPath("userData"), "hpp-data", KEY_FILE);
+  return join(getHppDataDir(), KEY_FILE);
 }
 
 /** 只读已有密钥；文件不存在或损坏时返回 null，绝不覆盖。 */

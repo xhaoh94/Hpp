@@ -1,9 +1,10 @@
 import { execFile } from "child_process";
 import { createHash, randomUUID } from "crypto";
 import { existsSync, mkdirSync, realpathSync } from "fs";
-import { homedir } from "os";
 import { join, relative, resolve, sep } from "path";
 import { promisify } from "util";
+
+import { getHppDataDir } from "../utils/hpp-data-dir";
 
 import type {
   SessionWorkspace,
@@ -50,8 +51,7 @@ export class WorktreeManager {
   constructor(private readonly configuredBaseDir?: string) {}
 
   private get baseDir() {
-    return this.configuredBaseDir
-      || join(process.env.HPP_DATA_DIR || join(homedir(), ".config", "hpp", "hpp-data"), "worktrees");
+    return this.configuredBaseDir || join(getHppDataDir(), "worktrees");
   }
 
   async probe(projectPath: string): Promise<WorktreeProbeResult> {

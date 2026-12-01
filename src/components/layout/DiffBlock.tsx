@@ -58,6 +58,7 @@ export function DiffBlock({ reviewId, diffs, projectPath, onOpenChange }: DiffBl
       patches: file.patches,
       status: file.status,
       statusExplicit: file.statusExplicit === true,
+      ...(file.baselineRef ? { baselineRef: file.baselineRef } : {}),
     })),
     [diffs, projectPath],
   );
@@ -208,7 +209,7 @@ export function DiffBlock({ reviewId, diffs, projectPath, onOpenChange }: DiffBl
                     path: resolveProjectFilePath(file.file, projectPath || ""),
                   });
                 }}
-                title={hasPatch ? undefined : file.file}
+                title={hasPatch ? undefined : "无法生成差异，点击打开文件"}
                 aria-expanded={hasPatch ? diffPreview?.file.file === file.file : undefined}
               >
                 <span className="chat-diff-file-path">
@@ -218,6 +219,9 @@ export function DiffBlock({ reviewId, diffs, projectPath, onOpenChange }: DiffBl
                   <span className="chat-diff-add">+{file.additions}</span>
                   <span className="chat-diff-del">-{file.deletions}</span>
                 </span>
+                {!hasPatch && (
+                  <span className="chat-diff-file-unavailable">无法生成差异</span>
+                )}
                 {hasPatch && (
                   <ChevronDown
                     size={14}

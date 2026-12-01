@@ -396,6 +396,28 @@ describe("chat process entry defaults", () => {
     }));
   });
 
+  it("drops stale duplicate entries of the same completed background task", () => {
+    const store = useChatStore.getState();
+    store.appendLastAssistantProcessEntry({
+      id: "bg-dup",
+      type: "subagent",
+      title: "后台",
+      timestamp: 1,
+      state: "running",
+      subagents: [
+        { id: "sa_dup:1", label: "后台", status: "completed", background: true, taskId: "sa_dup" },
+        { id: "sa_dup:2", label: "后台", status: "running", background: true, taskId: "sa_dup" },
+      ],
+    });
+    store.updateLastAssistantProcessEntry("bg-dup", {
+      state: "completed",
+      subagents: [{ id: "sa_dup:1", label: "后台", status: "completed", background: true, taskId: "sa_dup" }],
+    });
+
+    expect(useChatStore.getState().messages[0].process?.entries[0].subagents?.map((subagent) => subagent.id))
+      .toEqual(["sa_dup:1"]);
+  });
+
   // 增量事件常常只带状态：不能把已经收到的输出抹成 undefined，也不能把 running 打回 pending。
   it("keeps previously received subagent output on status-only updates", () => {
     const store = useChatStore.getState();

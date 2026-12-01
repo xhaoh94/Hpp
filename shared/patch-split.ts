@@ -1,4 +1,4 @@
-import { normalizeDiffPath, toProjectRelativePath } from "./diff-summary";
+import { isChangeWithoutDiff, normalizeDiffPath, toProjectRelativePath } from "./diff-summary";
 import type { DiffLike } from "./diff-summary";
 
 export type ReviewLineType = "context" | "del" | "add";
@@ -34,6 +34,8 @@ export interface ReviewFileDiff {
   patch: string;
   /** 同一文件各次修改的原始补丁，按产生顺序保存，撤销时需逆序应用。 */
   patches: string[];
+  /** 工具执行前的字节快照引用；审核撤销只信任它。 */
+  baselineRef?: { before: string | null; after: string | null };
   /** 补丁内按顺序排列的行（patch-only 渲染回退）。 */
   lines: ReviewSplitLine[];
 }
@@ -316,6 +318,8 @@ interface ReviewFileAccumulator {
   deletions: number;
   status: ReviewFileStatus;
   statusExplicit: boolean;
+  knownChange: boolean;
+  baselineRef?: { before: string | null; after: string | null };
 }
 
 /**
@@ -516,9 +520,11 @@ export function buildReviewDiff(diffs: DiffLike[], projectPath?: string): Review
         deletions: 0,
         status: "modified",
         statusExplicit: false,
+        knownChange: false,
       };
       byFile.set(key, entry);
     }
+    if (isChangeWithoutDiff(diff)) entry.knownChange = true;
     const status = REVIEW_STATUS_KEYS[diff.status || ""];
     const statusExplicit = diff.statusExplicit === true;
     if (status) {
@@ -532,6 +538,8 @@ export function buildReviewDiff(diffs: DiffLike[], projectPath?: string): Review
       entry.additions += Math.max(0, diff.additions || 0);
       entry.deletions += Math.max(0, diff.deletions || 0);
     }
+    // 同一文件的累计快照以后到的为准，与 chat-store 的去重语义一致。
+    if (diff.baselineRef) entry.baselineRef = diff.baselineRef;
   }
 
   const result: ReviewFileDiff[] = [];
@@ -555,6 +563,7 @@ export function buildReviewDiff(diffs: DiffLike[], projectPath?: string): Review
       && entry.status !== "added"
       && entry.status !== "deleted"
       && !hasUnsupportedMetadata
+      && !entry.knownChange
     ) continue;
     result.push({
       file: entry.file,
@@ -566,6 +575,7 @@ export function buildReviewDiff(diffs: DiffLike[], projectPath?: string): Review
       hasPatch,
       patch,
       patches: [...entry.patches],
+      ...(entry.baselineRef ? { baselineRef: entry.baselineRef } : {}),
       lines,
     });
   }

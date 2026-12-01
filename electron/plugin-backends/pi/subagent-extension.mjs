@@ -18,6 +18,10 @@ import {
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
+// 与 shared/text-limits.ts 的 MAX_SLUG_LENGTH 保持一致。
+// 本文件是原样拷贝到 out/main 的 worker，运行时拿不到 shared/，不能 import。
+const MAX_SLUG_LENGTH = 80;
+const MAX_SUBAGENT_LABEL_LENGTH = 80;
 const MAX_CONFIGURABLE_CONCURRENCY = 8;
 const MAX_BACKGROUND_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_BACKGROUND_TIMEOUT_MS = MAX_BACKGROUND_TIMEOUT_MS;
@@ -1228,7 +1232,7 @@ const normalizeModelPool = (value) => {
     const model = nonEmptyString(rawEntry.model);
     if (!model || model.length > 200 || seen.has(model)) continue;
     seen.add(model);
-    const label = nonEmptyString(rawEntry.label)?.slice(0, 80);
+    const label = nonEmptyString(rawEntry.label)?.slice(0, MAX_SUBAGENT_LABEL_LENGTH);
     entries.push({
       model,
       ...(label ? { label } : {}),
@@ -1586,7 +1590,7 @@ export const createHppSubagentExtension = (options = {}) => {
   };
 
   const sanitizePathSegment = (value) => (
-    String(value || "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "default"
+    String(value || "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, MAX_SLUG_LENGTH) || "default"
   );
 
   const getSubagentTaskDir = () => {

@@ -1,5 +1,6 @@
 import { countPatchChanges, patchDescribesChange } from "./unified-patch";
 import { fallbackCommandDescription } from "../../shared/command-description";
+import { PROCESS_DETAIL_MAX_CHARS } from "../../shared/text-limits";
 import type { ComputedFileDiff } from "./turn-file-diff";
 
 export type NormalizedToolKind =
@@ -72,6 +73,8 @@ export interface NormalizedFileDiff {
   deletions: number;
   status?: "added" | "deleted" | "modified";
   statusExplicit?: boolean;
+  /** 修改前快照引用；审核撤销只信任它，不从 patch 反向推导。 */
+  baselineRef?: { before: string | null; after: string | null };
 }
 
 type UnknownRecord = Record<string, unknown>;
@@ -285,7 +288,7 @@ const stringifyProcessValue = (value: unknown) => {
 };
 
 const truncateDetail = (value: string) => {
-  const maxLength = 1200;
+  const maxLength = PROCESS_DETAIL_MAX_CHARS;
   if (value.length <= maxLength) return value;
   return `${value.slice(0, maxLength)}...`;
 };
@@ -673,7 +676,13 @@ export const withoutToolDiffPayload = <T extends object>(event: T): T => {
         delete file.deletions;
         delete file.status;
         delete file.statusExplicit;
-        if (["edited", "modified", "written"].includes(String(file.action || ""))) file.action = undefined;
+        // 写入动作本身是「这个文件确实被改过」的证据。action 不能带到 process
+        // 条目里（会被当成重复的变更再次记录），但完全丢掉会让源码文件在
+        // diff 面板和产物清单里同时消失。保留一个只读标记即可。
+        if (["edited", "modified", "written"].includes(String(file.action || ""))) {
+          file.changed = true;
+          file.action = undefined;
+        }
         return file;
       })
     : record.files;
@@ -717,6 +726,7 @@ export const buildDiffsFromToolEvent = (
       deletions: fallback.deletions,
       status: fallback.status,
       statusExplicit: fallback.statusExplicit,
+      ...(fallback.baselineRef ? { baselineRef: fallback.baselineRef } : {}),
     }];
   }
 

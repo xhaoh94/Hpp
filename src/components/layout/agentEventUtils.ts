@@ -7,6 +7,7 @@ import type {
   AgentProcessStepStatus,
 } from "@/stores/chat-store";
 import { fallbackCommandDescription } from "@shared/command-description";
+import { PROCESS_DETAIL_MAX_CHARS } from "@shared/text-limits";
 import {
   getCommandNonZeroSummary,
   getPlanStepFallbackTitle,
@@ -389,7 +390,7 @@ export const stringifyProcessValue = (value: unknown) => {
 };
 
 export const truncateProcessDetail = (value: string) => {
-  const maxLength = 1200;
+  const maxLength = PROCESS_DETAIL_MAX_CHARS;
   if (value.length <= maxLength) return value;
   return `${value.slice(0, maxLength)}...`;
 };

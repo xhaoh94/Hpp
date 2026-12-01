@@ -17,10 +17,11 @@ import {
   loadOlderSessionMessages,
   parsePersistedChatMessage,
   parsePersistedData,
+  selectSessionModel,
   pickDefaultActiveSessionId,
   resolveHydratedActiveSessionId,
 } from "./useDataPersistence";
-import { useChatStore, type ChatMessage } from "@/stores/chat-store";
+import { useChatStore, type ChatMessage, type ModelInfo } from "@/stores/chat-store";
 import { useProjectStore } from "@/stores/project-store";
 
 describe("session config change notifications", () => {
@@ -623,5 +624,53 @@ describe("persisted composer snapshots", () => {
       action: "spawnAgent",
       subagents: [{ id: "thread-1", label: "Backend", status: "completed" }],
     }));
+  });
+});
+
+describe("selectSessionModel", () => {
+  const model = (id: string, provider: string): ModelInfo => ({
+    id,
+    name: id,
+    provider,
+    reasoning: true,
+  });
+  const dispatchEvent = vi.fn();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    dispatchEvent.mockReset();
+    vi.stubGlobal("window", { dispatchEvent, electronAPI: { saveData: vi.fn(async () => ({ success: true })) } });
+    useChatStore.setState({ currentModel: null });
+  });
+
+  afterEach(() => {
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    useChatStore.setState({ currentModel: null });
+  });
+
+  it("keeps the persisted selection when the model is gone instead of switching to another one", () => {
+    saveSessionModel("session-stale-model", model("removed-model", "gateway"));
+    const catalog = [model("available-a", "gateway"), model("available-b", "other")];
+
+    // 选择失效时不能自动落到目录里的第一个模型：保持原选择，发送时再报错。
+    expect(selectSessionModel("session-stale-model", catalog)).toBeNull();
+  });
+
+  it("returns the catalog entry when the persisted selection still exists", () => {
+    saveSessionModel("session-current-model", model("available-b", "other"));
+    const catalog = [model("available-a", "gateway"), model("available-b", "other")];
+
+    expect(selectSessionModel("session-current-model", catalog)?.id).toBe("available-b");
+  });
+
+  it("uses the first catalog model only when the session has no selection yet", () => {
+    const catalog = [model("available-a", "gateway"), model("available-b", "other")];
+
+    expect(selectSessionModel("session-without-model", catalog)?.id).toBe("available-a");
+
+    useChatStore.setState({ currentModel: model("available-b", "other") });
+    expect(selectSessionModel("session-without-model", catalog)?.id).toBe("available-b");
   });
 });

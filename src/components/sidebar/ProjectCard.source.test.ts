@@ -59,6 +59,24 @@ describe("ProjectCard lifecycle regression constraints", () => {
       .toBeLessThan(closeHandler.indexOf("if (empty) await discardSessionsCompletely"));
   });
 
+  it("warns before closing a session with running background tasks", () => {
+    const closeHandler = projectCardSource.slice(
+      projectCardSource.indexOf("const handleCloseSession"),
+      projectCardSource.indexOf("const handleDeleteProject"),
+    );
+
+    expect(closeHandler).toContain("collectRunningSubagents");
+    expect(closeHandler).toContain("subagent.background === true");
+    expect(closeHandler).toContain("showAppConfirm");
+    expect(closeHandler).toContain("关闭会话会终止这些任务");
+  });
+
+  it("shows a background-task badge in the session row", () => {
+    expect(projectCardSource).toContain("terminal-child-background-badge");
+    expect(projectCardSource).toContain("backgroundRunningCount");
+    expect(sidebarStyles).toContain(".terminal-child-background-badge");
+  });
+
   it("purges messages, session entry and disk rows in one permanent-delete routine", () => {
     const discardSource = readFileSync(new URL("../../lib/session-discard.ts", import.meta.url), "utf8");
 

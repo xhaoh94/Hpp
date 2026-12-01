@@ -19,11 +19,14 @@ import {
   unwrapToolText,
 } from "../../plugin-runtime/process-events";
 import { ToolFileDiffFallback } from "../../plugin-runtime/turn-file-diff";
+import type { ReviewBaselineSink } from "../../plugin-runtime/baseline-store";
 import {
   withoutToolDiffPayload,
   type NormalizedToolPayload,
 } from "../../plugin-runtime/process-events";
 import { getPluginWorkerInvocation } from "../../plugin-runtime/plugin-worker-runtime";
+import { resolvePluginDataDir } from "../../plugin-runtime/plugin-data-dir";
+import { STDERR_BUFFER_CHARS, STDERR_DETAIL_CHARS } from "../stderr-limits";
 import {
   buildNativeSubagentEvent,
   formatSubagentModel,
@@ -208,7 +211,7 @@ export class ClaudeSDKAgent {
   private streamedText = false;
   private isReady = false;
   /** provider 未回报补丁时的自算兜底（tool_start 抓快照 → tool_end 出差异）。 */
-  private readonly toolFileDiffFallback = new ToolFileDiffFallback();
+  private readonly toolFileDiffFallback: ToolFileDiffFallback;
   private models: AgentModel[] = [];
   private secretValues: string[] = [];
   private pendingGuidance: PendingClaudeGuidance | null = null;
@@ -216,9 +219,15 @@ export class ClaudeSDKAgent {
   private claudeSubagentToolCallIdByTaskId = new Map<string, string>();
   private completedToolUseIds = new Set<string>();
 
-  constructor(sessionId = "default", emit?: (event: UnknownRecord) => void, context?: ClaudeBackendContext) {
+  constructor(
+    sessionId = "default",
+    emit?: (event: UnknownRecord) => void,
+    context?: ClaudeBackendContext,
+    baselineSink?: ReviewBaselineSink,
+  ) {
     this.eventBuffer = new AgentEventBuffer(sessionId, emit);
     this.context = context;
+    this.toolFileDiffFallback = new ToolFileDiffFallback(baselineSink);
   }
 
   get sessionFilePath() {
@@ -237,7 +246,7 @@ export class ClaudeSDKAgent {
     this.secretValues = providers.map((provider) => optionalString(provider.apiKey)).filter((value): value is string => !!value);
 
     const worker = getPluginWorkerInvocation("claude-sdk-worker.mjs", ["CLAUDE_NODE_PATH"], true);
-    const runtimeRoot = join(this.context?.dataDir || process.env.HPP_DATA_DIR || process.cwd(), "claude-agent-sdk-runtime");
+    const runtimeRoot = join(resolvePluginDataDir(this.context?.dataDir), "claude-agent-sdk-runtime");
     const child = spawn(worker.command, worker.args, {
       cwd: projectPath,
       stdio: ["pipe", "pipe", "pipe"],
@@ -269,7 +278,7 @@ export class ClaudeSDKAgent {
     ));
     child.stderr?.on("data", (chunk: Buffer) => {
       const text = this.redact(chunk.toString());
-      stderrText = `${stderrText}${text}`.slice(-4000);
+      stderrText = `${stderrText}${text}`.slice(-STDERR_BUFFER_CHARS);
       console.log("[claude-sdk-worker]", text.trim());
     });
     child.stdin?.on("error", (error) => this.handleWorkerTermination(
@@ -279,7 +288,7 @@ export class ClaudeSDKAgent {
     child.on("error", (error) => this.handleWorkerTermination(child, `Claude Code 启动失败：${error.message}`));
     child.on("exit", (code, signal) => this.handleWorkerTermination(
       child,
-      `Claude Agent SDK worker 已退出（${signal || (code ?? "unknown")}）${stderrText.trim() ? `\n${stderrText.trim().slice(-1500)}` : ""}`,
+      `Claude Agent SDK worker 已退出（${signal || (code ?? "unknown")}）${stderrText.trim() ? `\n${stderrText.trim().slice(-STDERR_DETAIL_CHARS)}` : ""}`,
     ));
 
     await new Promise<void>((resolve, reject) => {
@@ -315,12 +324,13 @@ export class ClaudeSDKAgent {
     return !this.turnActive && !this.activePromptId && this.pendingUIRequestIds.size === 0;
   }
 
-  async sendMessage(message: string, images?: AgentImagePayload, options?: AgentSendOptions) {
-    if (!this.process || !this.isReady) throw new Error("Claude Agent SDK worker is not running");
-    if (!this.isIdle()) throw new Error("SESSION_BUSY");
+  /**
+   * 开始一个 Claude 回合（用户 prompt 或 SDK 后台通知自动拉起的宿主回合）。
+   * 两者共用同一套清理：保留 background 子任务快照，丢掉上一轮的 foreground
+   * 状态；否则后台任务完成后的自动回合会被当成已结束回合的迟到输出丢掉。
+   */
+  private beginTurn(promptId: string) {
     this.pendingGuidance = null;
-    // Background Claude tasks can finish after the parent turn. Preserve
-    // their snapshots and only discard foreground task state.
     for (const [toolCallId, snapshot] of this.claudeSubagentsByToolCallId) {
       if (snapshot.background !== true) this.claudeSubagentsByToolCallId.delete(toolCallId);
     }
@@ -328,10 +338,17 @@ export class ClaudeSDKAgent {
       if (!this.claudeSubagentsByToolCallId.has(toolCallId)) this.claudeSubagentToolCallIdByTaskId.delete(taskId);
     }
     this.completedToolUseIds.clear();
-    const promptId = options?.clientMessageId || this.createCommandId();
     this.activePromptId = promptId;
     this.turnActive = true;
     this.streamedText = false;
+    this.isAborting = false;
+  }
+
+  async sendMessage(message: string, images?: AgentImagePayload, options?: AgentSendOptions) {
+    if (!this.process || !this.isReady) throw new Error("Claude Agent SDK worker is not running");
+    if (!this.isIdle()) throw new Error("SESSION_BUSY");
+    const promptId = options?.clientMessageId || this.createCommandId();
+    this.beginTurn(promptId);
     this.emitEvent({ type: "message_start", role: "user", content: options?.displayMessage || message });
     this.emitEvent({ type: "stream_start", role: "assistant" });
     try {
@@ -568,6 +585,26 @@ export class ClaudeSDKAgent {
       case "history_snapshot":
         this.emitEvent({ type: "history_snapshot", messages: data.messages });
         break;
+      case "host_turn_started": {
+        // 后台任务完成后由 Claude SDK 自动拉起的回合：没有用户消息，但和
+        // 普通回合一样占用 activePromptId/turnActive，直到 prompt_done 收尾。
+        // 渲染层据此新建一条只有助手内容的回合，并插入系统提示。
+        const hostPromptId = String(optionalString(data.id) || "").trim();
+        if (!hostPromptId || this.turnActive || this.activePromptId) {
+          break;
+        }
+        this.beginTurn(hostPromptId);
+        this.emitEvent({
+          type: "host_turn_started",
+          id: hostPromptId,
+          reason: data.reason === "subagent_result" ? "subagent_result" : undefined,
+          taskIds: Array.isArray(data.taskIds)
+            ? data.taskIds.map((value) => String(value || "")).filter(Boolean)
+            : [],
+          clientUserMessageId: optionalString(data.clientUserMessageId) || `host:${hostPromptId}`,
+        });
+        break;
+      }
       case "session_file_path":
         this._sessionFilePath = optionalString(data.sessionFilePath) || this._sessionFilePath;
         this.emitEvent({ type: "session_file_path", sessionFilePath: this._sessionFilePath });
@@ -603,7 +640,9 @@ export class ClaudeSDKAgent {
         break;
       }
       case "message_end":
-        if (!this.turnActive || this.isAborting) break;
+        if (!this.turnActive || this.isAborting) {
+          break;
+        }
         if (!this.streamedText && optionalString(data.text)) {
           this.emitEvent({ type: "stream_delta", delta: data.text });
           this.streamedText = true;
@@ -829,6 +868,9 @@ export class ClaudeSDKAgent {
     const background = input.run_in_background === true
       || input.runInBackground === true
       || input.background === true
+      || data.background === true
+      || data.isBackgrounded === true
+      || data.is_backgrounded === true
       || metadata.run_in_background === true
       || metadata.runInBackground === true
       || metadata.background === true
@@ -843,7 +885,30 @@ export class ClaudeSDKAgent {
     const stopReason = normalizeNativeSubagentStopReason(
       data.stopReason ?? metadata.stopReason ?? resultRecord.stopReason,
     );
-    let status = getClaudeSubagentStatus({ ...data, status: rawStatus }, phase === "started" ? "running" : "completed");
+    // Claude 的后台 Agent tool_result 是「Async agent launched successfully」
+    // 启动回执，不是任务终态；把它当成 completed 会让监视窗立即消失。
+    const resultText = [
+      typeof rawResult === "string" ? rawResult : "",
+      typeof data.output === "string" ? data.output : "",
+      typeof data.result === "string" ? data.result : "",
+      typeof data.message === "string" ? data.message : "",
+      getNonEmptyString(resultRecord.text),
+      getNonEmptyString(resultRecord.content),
+      getNonEmptyString(resultRecord.output),
+      getNonEmptyString(resultRecord.result),
+      getNonEmptyString(asRecord(data.output).text),
+      getNonEmptyString(asRecord(data.output).content),
+      getNonEmptyString(data.result),
+      getNonEmptyString(data.message),
+    ].filter(Boolean).join("\n");
+    const asyncLaunchReceipt = /async agent launched/i.test(resultText);
+    // task_progress / task_updated 不带 status 时不能当成 completed：
+    // 后台 Agent 的进度帧会在 task_notification 之前持续到达，误判 completed
+    // 会让监视窗从第一帧就把任务过滤掉，胶囊永远不显示。
+    const fallbackStatus: NativeSubagentStatus = phase === "end"
+      ? "completed"
+      : previous?.status || "running";
+    let status = getClaudeSubagentStatus({ ...data, status: rawStatus }, fallbackStatus);
     if (stopReason === "timeout") status = "error";
     if (phase === "end" && background && !isTerminalNativeSubagentStatus(status)) status = "running";
     if (phase === "end" && background && status === "completed" && (
@@ -853,6 +918,7 @@ export class ClaudeSDKAgent {
       || resultRecord.background === true
       || !["completed", "complete", "done", "success", "succeeded"].includes(String(resultRecord.status || "").toLowerCase())
     )) status = "running";
+    if (phase === "end" && background && asyncLaunchReceipt) status = "running";
     if (previous && isTerminalNativeSubagentStatus(previous.status) && !isTerminalNativeSubagentStatus(status)) {
       status = previous.status;
     }
@@ -873,10 +939,10 @@ export class ClaudeSDKAgent {
       || getFirstNonEmptyString(data, ["description"])
       || getFirstNonEmptyString(input, ["description"])
       || previous?.title;
-    const subagentId = getFirstNonEmptyString(data, ["agentId", "agent_id", "sessionId", "session_id", "taskId", "task_id"])
-      || getFirstNonEmptyString(metadata, ["agentId", "agent_id", "sessionId", "session_id", "taskId", "task_id"])
-      || previous?.subagentId
-      || `claude-subagent-${toolCallId}`;
+    // 子任务 id 必须稳定在 toolUseId 上：tool_execution_start 先创建占位项，
+    // task_started 再带真实 agentId；若这里改用 agentId，渲染层会把它当成
+    // 第二个子任务，出现「Subagent + Fork」两张卡片。真实 taskId 另存。
+    const subagentId = previous?.subagentId || `claude-subagent-${toolCallId}`;
     const model = formatSubagentModel(input.model || data.model || metadata.model || resultRecord.model)
       || previous?.model;
     const usage = getClaudeSubagentUsage(data, metadata, resultRecord);
@@ -910,6 +976,7 @@ export class ClaudeSDKAgent {
         || Number(data.startedAt || data.started_at || metadata.startedAt || metadata.started_at)
         || Date.now(),
       background,
+      ...(taskId ? { taskId } : {}),
       ...(usage || previous?.usage ? { usage: usage || previous?.usage } : {}),
     };
     this.claudeSubagentsByToolCallId.set(toolCallId, snapshot);
