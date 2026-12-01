@@ -148,13 +148,18 @@ describe("ProcessBlock", () => {
     expect(getStickyButtonStackHeight([28, 28, 30])).toBe(94);
   });
 
-  it("collapses a thinking row and scrolls to its start when its locator is clicked", () => {
+  it("collapses a thinking row like the inline bulb in view, or centers it off-screen", () => {
     const source = readFileSync(resolve("src/components/layout/ProcessBlock.tsx"), "utf8");
     const styles = readFileSync(resolve("src/components/layout/ChatPanel.css"), "utf8");
-    // 快捷按钮：先折叠该条思考，再把它的开头滚到吸顶条下方。
-    expect(source).toContain("onClick={() => collapseThinkingAndScrollToStart(entryId)}");
+    // 快捷按钮：折叠该条思考；思考头仍在视野内时等同于点灯泡（保持原位），
+    // 只有折叠后已在视野外才滚到视口上 1/3 处。
+    expect(source).toContain("onClick={() => collapseThinking(entryId)}");
     expect(source).toContain("onToggleEntry(messageId, entryId, undefined, false)");
-    expect(source).toContain("scrollTargetBelowSticky(container, row)");
+    expect(source).toContain("const inViewport = nextTop >= containerRect.top && nextTop <= containerRect.bottom;");
+    expect(source).toContain("if (inViewport) return;");
+    expect(source).toContain("containerRect.height / 3");
+    expect(source).toContain("container.scrollTop += nextTop - targetTop;");
+    expect(source).not.toContain("nextTop - previousTop");
     expect(source).toContain("折叠第 ${index + 1} 条思考");
     expect(source).not.toContain("scrollToStuckThinking");
     expect(source).not.toContain("jump-highlight");

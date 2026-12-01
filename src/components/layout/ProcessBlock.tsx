@@ -1422,16 +1422,24 @@ export function ProcessBlock({
   }, []);
 
   /**
-   * 折叠一条展开的思考，并把它的开头滚到吸顶条下方。
-   * 折叠会先改变行高，所以等 React 提交后再按新布局计算滚动位置。
+   * 折叠一条展开的思考。
+   * - 折叠后思考头仍在视野内：等同点击思考行左侧的灯泡，保持原有位置；
+   * - 已在视野外：滚到视口从上往下约 1/3 处，避免贴屏幕顶部。
    */
-  const collapseThinkingAndScrollToStart = useCallback((entryId: string) => {
+  const collapseThinking = useCallback((entryId: string) => {
     const container = stickyScrollContainerRef.current;
     const row = thinkingRowsRef.current.get(entryId);
     onToggleEntry(messageId, entryId, undefined, false);
     if (!container || !row) return;
+    // 折叠会改变行高，等 React 提交后再按新布局判断思考头的位置。
     requestAnimationFrame(() => {
-      if (row.isConnected) scrollTargetBelowSticky(container, row);
+      if (!row.isConnected) return;
+      const containerRect = container.getBoundingClientRect();
+      const nextTop = row.getBoundingClientRect().top;
+      const inViewport = nextTop >= containerRect.top && nextTop <= containerRect.bottom;
+      if (inViewport) return;
+      const targetTop = containerRect.top + containerRect.height / 3;
+      container.scrollTop += nextTop - targetTop;
     });
   }, [messageId, onToggleEntry]);
 
@@ -1454,7 +1462,7 @@ export function ProcessBlock({
                   data-thinking-id={entryId}
                   title={`折叠第 ${index + 1} 条思考`}
                   aria-label={`折叠第 ${index + 1} 条思考`}
-                  onClick={() => collapseThinkingAndScrollToStart(entryId)}
+                  onClick={() => collapseThinking(entryId)}
                 >
                   <ProcessEntryIcon type="thinking" />
                   {sortedExpandedThinkingIds.length > 1 && (
