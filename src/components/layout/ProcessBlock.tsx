@@ -914,13 +914,6 @@ const getRenderedContentMetrics = (element: HTMLElement | null) => {
   };
 };
 
-export const isThinkingPastStickyBoundary = (
-  rowTop: number,
-  rowBottom: number,
-  boundary: number,
-  expanded: boolean,
-) => expanded && rowTop < boundary && rowBottom > boundary;
-
 export const getStickyButtonStackHeight = (
   buttonHeights: number[],
   gap = STICKY_CONTROL_GAP,
@@ -979,15 +972,11 @@ const getStickyOcclusionHeight = (container: HTMLElement, target: HTMLElement) =
       const thinkingControls = Array.from(
         sticky.querySelectorAll<HTMLElement>(".chat-process-sticky-thinking"),
       );
-      const targetIndex = thinkingControls.findIndex(
-        (control) => control.dataset.thinkingId === targetThinkingId,
+      // 点击折叠后目标思考的按钮会消失，但其它展开思考的按钮仍留在吸顶栏里，
+      // 它们都在目标位置上方，全部计入遮挡高度。
+      const remainingControls = thinkingControls.filter(
+        (control) => control.dataset.thinkingId !== targetThinkingId,
       );
-      // Thoughts before the target remain sticky after the jump. Include only
-      // those controls; the target and later controls will disappear once
-      // their rows move below the sticky boundary.
-      const remainingControls = targetIndex >= 0
-        ? thinkingControls.slice(0, targetIndex)
-        : thinkingControls;
       if (remainingControls.length > 0) {
         const remainingHeight = getStickyButtonStackHeight(remainingControls.map((control) => (
           Math.ceil(control.getBoundingClientRect().height || 0)
@@ -1031,10 +1020,9 @@ const getStickyVisualBottom = (container: HTMLElement, target: HTMLElement) => {
     const thinkingControls = Array.from(
       sticky.querySelectorAll<HTMLElement>(".chat-process-sticky-thinking"),
     );
-    const targetIndex = thinkingControls.findIndex(
-      (control) => control.dataset.thinkingId === targetThinkingId,
-    );
-    for (const control of targetIndex >= 0 ? thinkingControls.slice(0, targetIndex) : thinkingControls) {
+    // 折叠后目标按钮消失；其它展开思考的按钮仍在吸顶栏里。
+    for (const control of thinkingControls) {
+      if (control.dataset.thinkingId === targetThinkingId) continue;
       bottom = Math.max(bottom, control.getBoundingClientRect().bottom);
     }
   }
@@ -1305,28 +1293,29 @@ export function ProcessBlock({
   // --- 吸顶定位条：复用聊天滚动容器的 scroll 事件，避免 IntersectionObserver
   // 以 viewport 为 root 导致聊天区域较矮时判断不准确。 ---
   const [processStuck, setProcessStuck] = useState(false);
-  const [stuckThinkingIds, setStuckThinkingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedThinkingIds, setExpandedThinkingIds] = useState<ReadonlySet<string>>(() => new Set());
   const processToggleElementRef = useRef<HTMLElement | null>(null);
   const stickyElementRef = useRef<HTMLDivElement | null>(null);
   const thinkingRowsRef = useRef(new Map<string, HTMLElement>());
   const stickyScrollContainerRef = useRef<HTMLElement | null>(null);
-  const sortedStuckThinkingIds = useMemo(() => {
+  const sortedExpandedThinkingIds = useMemo(() => {
     const entryOrder = new Map(mergedEntries.map((entry, index) => [entry.id, index]));
-    return [...stuckThinkingIds].sort((left, right) => (
+    return [...expandedThinkingIds].sort((left, right) => (
       (entryOrder.get(left) ?? Number.MAX_SAFE_INTEGER) -
       (entryOrder.get(right) ?? Number.MAX_SAFE_INTEGER)
     ));
-  }, [mergedEntries, stuckThinkingIds]);
+  }, [mergedEntries, expandedThinkingIds]);
 
   const refreshStickyState = useCallback(() => {
     const container = stickyScrollContainerRef.current;
     if (!container) {
       setProcessStuck(false);
-      setStuckThinkingIds((prev) => prev.size === 0 ? prev : new Set());
+      setExpandedThinkingIds((prev) => prev.size === 0 ? prev : new Set());
       return;
     }
 
-    const containerTop = container.getBoundingClientRect().top;
+    const containerRect = container.getBoundingClientRect();
+    const containerTop = containerRect.top;
     const stickyTopOffset = Number.parseFloat(
       stickyElementRef.current ? window.getComputedStyle(stickyElementRef.current).top : "0",
     ) || 0;
@@ -1353,43 +1342,26 @@ export function ProcessBlock({
     const processStuckNow = messageContentOverTenLines && !!toggle &&
       toggle.getBoundingClientRect().bottom <= processBoundary &&
       (!messageWrap || messageWrap.getBoundingClientRect().bottom > processBoundary);
-    setProcessStuck(processStuckNow);
+    // 有展开的思考时吸顶栏也要出现（按钮就挂在里面）；但已经滚出视口的
+    // 历史/后续消息不能一起显示，否则会把吸顶栈堆高、推偏当前按钮。
+    const messageRect = messageWrap?.getBoundingClientRect();
+    const messageInViewport = !messageRect || (
+      messageRect.bottom > containerRect.top && messageRect.top < containerRect.bottom
+    );
 
-    const stickyProcessControl = stickyElementRef.current
-      ?.querySelector<HTMLElement>(".chat-process-sticky-toggle");
-    const processControlHeight = processStuckNow
-      ? Math.ceil(stickyProcessControl?.getBoundingClientRect().height || 0) + STICKY_CONTROL_GAP
-      : 0;
-    const thinkingBoundary = processBoundary + processControlHeight;
-
-    const nextStuckThinkingIds = new Set<string>();
+    const nextExpandedThinkingIds = new Set<string>();
     for (const [entryId, row] of thinkingRowsRef.current) {
-      const rect = row.getBoundingClientRect();
-      const output = row.querySelector<HTMLElement>(".chat-process-thinking-output");
-      const outputMetrics = getRenderedContentMetrics(output);
-      const contentOverTenLines = isRenderedContentOverLineLimit(
-        outputMetrics.contentHeight,
-        outputMetrics.lineHeight,
-      );
-      // Only keep the expanded thinking entry currently crossing the sticky
-      // boundary: its heading has left the viewport, while its body is still
-      // being read. Short entries never get a locator; once a long row scrolls
-      // past completely, remove it as well.
-      if (contentOverTenLines && isThinkingPastStickyBoundary(
-        rect.top,
-        rect.bottom,
-        thinkingBoundary,
-        row.classList.contains("expanded"),
-      )) {
-        nextStuckThinkingIds.add(entryId);
-      }
+      // 只要思考处于展开状态就给一个快捷折叠入口；不再要求它越过吸顶线，
+      // 也不要求内容超过十行——用户展开后就应立刻能收起。
+      if (row.classList.contains("expanded")) nextExpandedThinkingIds.add(entryId);
     }
 
-    setStuckThinkingIds((prev) => {
-      if (prev.size === nextStuckThinkingIds.size && [...prev].every((id) => nextStuckThinkingIds.has(id))) {
+    setProcessStuck(messageInViewport && (processStuckNow || nextExpandedThinkingIds.size > 0));
+    setExpandedThinkingIds((prev) => {
+      if (prev.size === nextExpandedThinkingIds.size && [...prev].every((id) => nextExpandedThinkingIds.has(id))) {
         return prev;
       }
-      return nextStuckThinkingIds;
+      return nextExpandedThinkingIds;
     });
   }, []);
 
@@ -1435,7 +1407,7 @@ export function ProcessBlock({
   useEffect(() => {
     const container = stickyScrollContainerRef.current;
     if (container) updateStickyStackLayout(container);
-  }, [processStuck, stuckThinkingIds]);
+  }, [processStuck, expandedThinkingIds]);
 
   useEffect(() => () => {
     const container = stickyScrollContainerRef.current;
@@ -1449,6 +1421,20 @@ export function ProcessBlock({
     if (target && container) scrollTargetBelowSticky(container, target);
   }, []);
 
+  /**
+   * 折叠一条展开的思考，并把它的开头滚到吸顶条下方。
+   * 折叠会先改变行高，所以等 React 提交后再按新布局计算滚动位置。
+   */
+  const collapseThinkingAndScrollToStart = useCallback((entryId: string) => {
+    const container = stickyScrollContainerRef.current;
+    const row = thinkingRowsRef.current.get(entryId);
+    onToggleEntry(messageId, entryId, undefined, false);
+    if (!container || !row) return;
+    requestAnimationFrame(() => {
+      if (row.isConnected) scrollTargetBelowSticky(container, row);
+    });
+  }, [messageId, onToggleEntry]);
+
   const stickyLocator = (
       <div
         ref={stickyElementRef}
@@ -1458,9 +1444,9 @@ export function ProcessBlock({
         data-visible={processStuck ? "true" : "false"}
       >
         <div className="chat-process-sticky-inner">
-          {sortedStuckThinkingIds.length > 0 && (
-            <div className="chat-process-sticky-thinking-list" aria-label="当前吸顶思考">
-              {sortedStuckThinkingIds.map((entryId, index) => (
+          {sortedExpandedThinkingIds.length > 0 && (
+            <div className="chat-process-sticky-thinking-list" aria-label="已展开的思考">
+              {sortedExpandedThinkingIds.map((entryId, index) => (
                 <button
                   key={entryId}
                   type="button"
@@ -1468,10 +1454,10 @@ export function ProcessBlock({
                   data-thinking-id={entryId}
                   title={`折叠第 ${index + 1} 条思考`}
                   aria-label={`折叠第 ${index + 1} 条思考`}
-                  onClick={() => onToggleEntry(messageId, entryId, undefined, false)}
+                  onClick={() => collapseThinkingAndScrollToStart(entryId)}
                 >
                   <ProcessEntryIcon type="thinking" />
-                  {sortedStuckThinkingIds.length > 1 && (
+                  {sortedExpandedThinkingIds.length > 1 && (
                     <span className="chat-process-sticky-thinking-index">{index + 1}</span>
                   )}
                 </button>

@@ -11,7 +11,6 @@ import {
   getStickyAdjustedScrollTop,
   getStickyVisualCorrectionScrollTop,
   isRenderedContentOverLineLimit,
-  isThinkingPastStickyBoundary,
   ProcessBlock,
 } from "./ProcessBlock";
 
@@ -75,7 +74,7 @@ describe("ProcessBlock", () => {
   it("renders multiple sticky-thinking locators in document order", () => {
     const source = readFileSync(resolve("src/components/layout/ProcessBlock.tsx"), "utf8");
     const styles = readFileSync(resolve("src/components/layout/ChatPanel.css"), "utf8");
-    expect(source).toContain("const sortedStuckThinkingIds = useMemo");
+    expect(source).toContain("const sortedExpandedThinkingIds = useMemo");
     expect(source).toContain("chat-process-sticky-thinking-list");
     expect(source).toContain("折叠第 ${index + 1} 条思考");
     expect(styles).toContain("--chat-process-thinking-button-width: 44px");
@@ -100,11 +99,14 @@ describe("ProcessBlock", () => {
     expect(processLocatorStyles).toContain("margin-left: calc(0px - var(--chat-process-thinking-rail-width))");
   });
 
-  it("only keeps an expanded thinking entry while its body crosses the sticky boundary", () => {
-    expect(isThinkingPastStickyBoundary(79, 240, 80, true)).toBe(true);
-    expect(isThinkingPastStickyBoundary(-500, 79, 80, true)).toBe(false);
-    expect(isThinkingPastStickyBoundary(81, 240, 80, true)).toBe(false);
-    expect(isThinkingPastStickyBoundary(79, 240, 80, false)).toBe(false);
+  it("shows a locator for every expanded thinking row without waiting for it to scroll out", () => {
+    const source = readFileSync(resolve("src/components/layout/ProcessBlock.tsx"), "utf8");
+    // 展开即出现快捷按钮：不再要求思考越过吸顶线，也不再按内容行数筛。
+    expect(source).toContain('if (row.classList.contains("expanded")) nextExpandedThinkingIds.add(entryId);');
+    expect(source).toContain("setProcessStuck(messageInViewport && (processStuckNow || nextExpandedThinkingIds.size > 0))");
+    // 历史/后续消息即使有展开思考，也不能把吸顶栈撑高。
+    expect(source).toContain("const messageInViewport = !messageRect || (");
+    expect(source).not.toContain("isThinkingPastStickyBoundary");
   });
 
   it("only enables thinking locators for content taller than ten rendered lines", () => {
@@ -146,11 +148,13 @@ describe("ProcessBlock", () => {
     expect(getStickyButtonStackHeight([28, 28, 30])).toBe(94);
   });
 
-  it("collapses a stuck thinking row when its locator is clicked", () => {
+  it("collapses a thinking row and scrolls to its start when its locator is clicked", () => {
     const source = readFileSync(resolve("src/components/layout/ProcessBlock.tsx"), "utf8");
     const styles = readFileSync(resolve("src/components/layout/ChatPanel.css"), "utf8");
-    // 吸顶思考按钮不再跳回思考开头，点击直接把该条思考折叠起来。
-    expect(source).toContain("onClick={() => onToggleEntry(messageId, entryId, undefined, false)}");
+    // 快捷按钮：先折叠该条思考，再把它的开头滚到吸顶条下方。
+    expect(source).toContain("onClick={() => collapseThinkingAndScrollToStart(entryId)}");
+    expect(source).toContain("onToggleEntry(messageId, entryId, undefined, false)");
+    expect(source).toContain("scrollTargetBelowSticky(container, row)");
     expect(source).toContain("折叠第 ${index + 1} 条思考");
     expect(source).not.toContain("scrollToStuckThinking");
     expect(source).not.toContain("jump-highlight");
