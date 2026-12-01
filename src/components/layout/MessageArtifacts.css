@@ -87,11 +87,13 @@
 }
 
 /* 展开后是独立卡片：自带背景和边框，与上面胶囊留一点间隙，
-   不再把胶囊背景拉长成一张大卡。 */
+   不再把胶囊背景拉长成一张大卡。宽度随文件名自适应，短文件名不再
+   拖着一大片空白；过长时在 max-width 内省略。 */
 .chat-artifacts-list {
   display: flex;
   flex-direction: column;
-  width: 260px;
+  width: fit-content;
+  min-width: 160px;
   max-width: min(420px, 80vw);
   margin-top: 5px;
   padding: 5px;

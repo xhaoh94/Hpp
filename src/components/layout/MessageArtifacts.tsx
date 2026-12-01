@@ -1,6 +1,8 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { ChevronDown, FileText, Image as ImageIcon, FileCode } from "lucide-react";
 import { collectMessageArtifacts, type MessageArtifact } from "@/lib/message-artifacts";
+import { resolveProjectFilePath } from "@/lib/project-file-path";
+import { FileContextMenu, type FileContextMenuState } from "@/components/shared/FileContextMenu";
 import type { ChatMessage } from "@/stores/chat-store";
 import "./MessageArtifacts.css";
 
@@ -54,7 +56,22 @@ export const MessageArtifacts = memo(function MessageArtifacts({
     [message, excludePaths, workspacePath],
   );
   const [expanded, setExpanded] = useState(false);
+  const [contextMenu, setContextMenu] = useState<FileContextMenuState | null>(null);
   if (artifacts.length === 0) return null;
+
+  const openArtifactContextMenu = (
+    event: ReactMouseEvent<HTMLButtonElement>,
+    artifact: MessageArtifact,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    // 产物路径可能来自模型写的相对路径：右键动作都基于绝对路径。
+    setContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      path: resolveProjectFilePath(artifact.path, workspacePath || ""),
+    });
+  };
 
   const images = artifacts.filter((artifact) => artifact.kind === "image");
   const collapsedThumbnails = images.slice(0, MAX_THUMBNAILS);
@@ -90,6 +107,7 @@ export const MessageArtifacts = memo(function MessageArtifacts({
                 type="button"
                 className="chat-artifact-row"
                 onClick={() => onOpenFile(artifact.path, { preview: true })}
+                onContextMenu={(event) => openArtifactContextMenu(event, artifact)}
                 title={artifact.path}
               >
                 {artifact.kind === "image" ? (
@@ -102,6 +120,13 @@ export const MessageArtifacts = memo(function MessageArtifacts({
             );
           })}
         </div>
+      )}
+      {contextMenu && (
+        <FileContextMenu
+          {...contextMenu}
+          projectPath={workspacePath}
+          onClose={() => setContextMenu(null)}
+        />
       )}
     </div>
   );
