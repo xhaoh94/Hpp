@@ -103,10 +103,30 @@ describe("ProcessBlock", () => {
     const source = readFileSync(resolve("src/components/layout/ProcessBlock.tsx"), "utf8");
     // 展开即出现快捷按钮：不再要求思考越过吸顶线，也不再按内容行数筛。
     expect(source).toContain('if (row.classList.contains("expanded")) nextExpandedThinkingIds.add(entryId);');
-    expect(source).toContain("setProcessStuck(messageInViewport && (processStuckNow || nextExpandedThinkingIds.size > 0))");
+    expect(source).toContain("setProcessStuck(messageInViewport && (");
+    expect(source).toContain("processStuckNow ||");
+    expect(source).toContain("nextExpandedThinkingIds.size > 0 ||");
+    expect(source).toContain("expandedSummaryIdsRef.current.length > 0");
     // 历史/后续消息即使有展开思考，也不能把吸顶栈撑高。
     expect(source).toContain("const messageInViewport = !messageRect || (");
     expect(source).not.toContain("isThinkingPastStickyBoundary");
+  });
+
+  it("shows a sticky collapse button for each expanded standard-level operation summary", () => {
+    const source = readFileSync(resolve("src/components/layout/ProcessBlock.tsx"), "utf8");
+    const styles = readFileSync(resolve("src/components/layout/ChatPanel.css"), "utf8");
+    // 摘要展开时就给吸顶收起入口，不要求它先滚出视野。
+    expect(source).toContain("const sortedExpandedSummaryIds = useMemo");
+    expect(source).toContain("chat-process-sticky-operation-list");
+    expect(source).toContain("data-operation-summary-id={entry.id}");
+    expect(source).toContain("onClick={() => collapseOperationSummary(entryId)}");
+    expect(source).toContain("expandedSummaryIdsRef.current.length > 0");
+    // 点击即折叠合并摘要，与思考吸顶按钮一样在摘要已滚出视野时拉回视口上 1/3 处。
+    expect(source).toContain("toggleOperationSummary(entryId);");
+    expect(source).toContain("const inViewport = nextTop >= containerRect.top && nextTop <= containerRect.bottom;");
+    expect(source).toContain("containerRect.height / 3");
+    expect(styles).toContain(".chat-process-sticky-operation-list");
+    expect(styles).toContain(".chat-process-sticky-operation {");
   });
 
   it("only enables thinking locators for content taller than ten rendered lines", () => {

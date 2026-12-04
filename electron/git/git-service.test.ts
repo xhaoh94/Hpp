@@ -1,10 +1,10 @@
 import { execFileSync } from "child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { GitService, repoNameFromCloneUrl } from "./git-service";
+import { cleanupFailedClone, GitService, repoNameFromCloneUrl } from "./git-service";
 
 const git = (cwd: string, args: string[]) =>
   execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -815,6 +815,76 @@ describe("GitService", { timeout: 20_000 }, () => {
     expect((await service.clone("--upload-pack=evil", parent, "x")).success).toBe(false);
   });
 
+  it("cleans up a half-cloned directory so the same target can be retried", async () => {
+    // 只在 Windows 上能稳定触发：`con` 是保留设备名，对象层可以入库，checkout 却会失败。
+    if (process.platform !== "win32") return;
+    const base = mkdtempSync(join(tmpdir(), "hpp-git-clone-retry-"));
+    temps.push(base);
+    const source = join(base, "source");
+    createRepo(source);
+    const branch = git(source, ["symbolic-ref", "--short", "HEAD"]);
+
+    // 手工造一个含非法路径的提交，让 clone 在 checkout 阶段失败。
+    const blobFile = join(base, "blob.txt");
+    writeFileSync(blobFile, "bad\n", "utf8");
+    const blob = git(source, ["hash-object", "-w", blobFile]);
+    const tree = execFileSync("git", ["mktree"], {
+      cwd: source,
+      encoding: "utf8",
+      input: `100644 blob ${blob}\tcon\n`,
+    }).trim();
+    const commit = execFileSync("git", ["commit-tree", tree, "-p", "HEAD"], {
+      cwd: source,
+      encoding: "utf8",
+      input: "invalid path\n",
+    }).trim();
+    git(source, ["update-ref", `refs/heads/${branch}`, commit]);
+
+    const parent = join(base, "clones");
+    const failed = await service.clone(source, parent, "broken");
+    expect(failed.success).toBe(false);
+    // 失败后不能留下只含 .git 的残骸，否则重试会被「目标目录已存在且非空」拦住。
+    expect(existsSync(join(parent, "broken"))).toBe(false);
+
+    // 源仓库恢复后，直接用同一个目录名重试应该成功。
+    git(source, ["update-ref", `refs/heads/${branch}`, "HEAD~1"]);
+    const retried = await service.clone(source, parent, "broken");
+    expect(retried.success).toBe(true);
+    expect(existsSync(join(parent, "broken", "README.md"))).toBe(true);
+  });
+
+  it("keeps a pre-existing empty target directory but empties it after a failed clone", async () => {
+    if (process.platform !== "win32") return;
+    const base = mkdtempSync(join(tmpdir(), "hpp-git-clone-empty-"));
+    temps.push(base);
+    const source = join(base, "source");
+    createRepo(source);
+    const branch = git(source, ["symbolic-ref", "--short", "HEAD"]);
+    const blobFile = join(base, "blob.txt");
+    writeFileSync(blobFile, "bad\n", "utf8");
+    const blob = git(source, ["hash-object", "-w", blobFile]);
+    const tree = execFileSync("git", ["mktree"], {
+      cwd: source,
+      encoding: "utf8",
+      input: `100644 blob ${blob}\tcon\n`,
+    }).trim();
+    const commit = execFileSync("git", ["commit-tree", tree, "-p", "HEAD"], {
+      cwd: source,
+      encoding: "utf8",
+      input: "invalid path\n",
+    }).trim();
+    git(source, ["update-ref", `refs/heads/${branch}`, commit]);
+
+    const parent = join(base, "clones");
+    const destination = join(parent, "broken");
+    mkdirSync(destination, { recursive: true });
+    const failed = await service.clone(source, parent, "broken");
+    expect(failed.success).toBe(false);
+    // 目录是用户在选目录时建的，清理时保留目录本身，只清空 clone 写进去的内容。
+    expect(existsSync(destination)).toBe(true);
+    expect(readdirSync(destination)).toEqual([]);
+  });
+
   it("untracks a committed folder without touching the working tree, then ignores it", async () => {
     const root = mkdtempSync(join(tmpdir(), "hpp-git-untrack-"));
     temps.push(root);
@@ -851,6 +921,37 @@ describe("GitService", { timeout: 20_000 }, () => {
     const result = await service.untrackPath(root, "missing.md");
     expect(result.success).toBe(false);
     expect(result.error).toContain("没有被 Git 跟踪");
+  });
+});
+
+describe("cleanupFailedClone", () => {
+  it("removes a directory created only by the failed clone", () => {
+    const base = mkdtempSync(join(tmpdir(), "hpp-git-cleanup-"));
+    try {
+      const destination = join(base, "repo");
+      mkdirSync(join(destination, ".git"), { recursive: true });
+      writeFileSync(join(destination, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+
+      expect(cleanupFailedClone(destination, false)).toBe("");
+      expect(existsSync(destination)).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("empties a pre-existing directory but keeps the directory itself", () => {
+    const base = mkdtempSync(join(tmpdir(), "hpp-git-cleanup-existing-"));
+    try {
+      const destination = join(base, "repo");
+      mkdirSync(join(destination, ".git"), { recursive: true });
+      writeFileSync(join(destination, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+
+      expect(cleanupFailedClone(destination, true)).toBe("");
+      expect(existsSync(destination)).toBe(true);
+      expect(readdirSync(destination)).toEqual([]);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 

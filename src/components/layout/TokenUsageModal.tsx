@@ -6,6 +6,7 @@ import type { ChatMessage } from "@/stores/chat-store";
 import { useSessionTokenSummary } from "@/hooks/useFullSessionMessages";
 import {
   formatTokenCacheRate,
+  formatTokenUsageModelLabel,
   getTokenCacheRate,
   type TokenUsageGroup,
 } from "@/lib/token-usage-stats";
@@ -44,20 +45,32 @@ function TokenUsageTable({
             </tr>
           </thead>
           <tbody>
-            {groups.map((group) => (
-              <tr key={group.key}>
-                <th scope="row" title={group.inferred ? "旧消息未记录模型 ID，按模型名称回退" : undefined}>
-                  <span className="token-usage-name">{group.name}</span>
-                  {group.detail && <span className="token-usage-detail">{group.detail}</span>}
-                </th>
-                <td title={fullTokenTitle(group.input)}>{formatContextTokenAmount(group.input)}</td>
-                <td title={fullTokenTitle(group.output)}>{formatContextTokenAmount(group.output)}</td>
-                <td title={fullTokenTitle(group.cachedInput)}>{formatContextTokenAmount(group.cachedInput)}</td>
-                <td title={`${group.cachedInput.toLocaleString()} / ${group.input.toLocaleString()}`}>
-                  {formatTokenCacheRate(getTokenCacheRate(group))}
-                </td>
-              </tr>
-            ))}
+            {groups.map((group) => {
+              const modelTitle = [
+                formatTokenUsageModelLabel(group),
+                group.labels.length > 0 ? `模型标签：${group.labels.join(" · ")}` : "",
+                group.inferred ? "旧消息未记录模型 ID，按模型名称回退" : "",
+              ].filter(Boolean).join("\n");
+              return (
+                <tr key={group.key}>
+                  <th scope="row">
+                    {/* 单行展示「渠道名/模型名」；渠道用次要色，保持层级但不占第二行。 */}
+                    <span className="token-usage-name" title={modelTitle}>
+                      {group.providers.length > 0 && (
+                        <span className="token-usage-provider">{group.providers.join(" · ")}/</span>
+                      )}
+                      {group.name}
+                    </span>
+                  </th>
+                  <td title={fullTokenTitle(group.input)}>{formatContextTokenAmount(group.input)}</td>
+                  <td title={fullTokenTitle(group.output)}>{formatContextTokenAmount(group.output)}</td>
+                  <td title={fullTokenTitle(group.cachedInput)}>{formatContextTokenAmount(group.cachedInput)}</td>
+                  <td title={`${group.cachedInput.toLocaleString()} / ${group.input.toLocaleString()}`}>
+                    {formatTokenCacheRate(getTokenCacheRate(group))}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       ) : (

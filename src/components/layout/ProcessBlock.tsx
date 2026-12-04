@@ -329,6 +329,12 @@ const openSubagentMonitor = (subagentId: string) => {
   window.dispatchEvent(new CustomEvent(SUBAGENT_MONITOR_OPEN_EVENT, { detail: { subagentId } }));
 };
 
+/** 失败/中断原因压成一行，直接展示在摘要卡里；完整内容仍走详细流程。 */
+const formatSubagentFailurePreview = (value?: string) => {
+  const text = (value || "").replace(/\s+/g, " ").trim();
+  return text.length > 220 ? `${text.slice(0, 219)}…` : text;
+};
+
 /**
  * 胶囊的原生 title 只放身份信息。
  * 长内容（prompt / message）交给 Markdown 悬停卡 —— 塞进 title 只会变成一大坨源码。
@@ -336,6 +342,7 @@ const openSubagentMonitor = (subagentId: string) => {
 const getSubagentTooltip = (subagent: AgentSubagent) => [
   subagent.label,
   formatSubagentStatusLabel(subagent.status, subagent.stopReason),
+  subagent.stopDetail,
   subagent.model,
   formatSubagentUsage(subagent.usage),
   subagent.path,
@@ -375,6 +382,10 @@ function SubagentEntryRow({
   const expanded = expandedId ? subagents.find((subagent) => subagent.id === expandedId) : undefined;
   const expandedUsage = formatSubagentUsage(expanded?.usage);
   const expandedText = expanded?.message?.trim() || "";
+  const failureDetail = expanded && (expanded.status === "error" || expanded.status === "interrupted")
+    ? expanded.stopDetail?.trim() || expanded.message?.trim() || ""
+    : "";
+  const failurePreview = formatSubagentFailurePreview(failureDetail);
   // 胶囊/面板用极简标题；一级展开多给一句上下文，完整说明走一级/二级展开。
   const fullPrompt = expanded?.prompt?.trim() || "";
   const summaryText = getSubagentSummaryText(fullPrompt, expandedText);
@@ -448,6 +459,11 @@ function SubagentEntryRow({
             </div>
             {summaryText && (
               <p className="chat-subagent-summary-text" title={fullPrompt || undefined}>{summaryText}</p>
+            )}
+            {/* 失败/中断原因不再只藏在状态徽标的 tooltip 里；否则用户只能看到
+                「失败/已中断」和任务描述，排查时还得猜。 */}
+            {failurePreview && (
+              <p className="chat-subagent-failure" title={failureDetail}>{failurePreview}</p>
             )}
             {expandedText && (
               <button
@@ -558,6 +574,7 @@ function ProcessEntryRow({
       <div className="chat-process-operation-summary-block">
         <button
           type="button"
+          data-operation-summary-id={entry.id}
           className={`chat-process-operation-summary${entry.state === "running" ? " running" : ""}`}
           onClick={(event) => {
             // 展开会改变高度，必须走滚动保持：否则贴底时内容一长高就会被拽回底部。
@@ -1305,6 +1322,19 @@ export function ProcessBlock({
       (entryOrder.get(right) ?? Number.MAX_SAFE_INTEGER)
     ));
   }, [mergedEntries, expandedThinkingIds]);
+  // 「标准」档展开的合并摘要也提供吸顶收起入口。只统计当前真正渲染出来的
+  // 摘要，避免处理块整段收起后残留的展开状态继续占着左侧轨道。
+  const sortedExpandedSummaryIds = useMemo(() => {
+    const entryOrder = new Map(mergedEntries.map((entry, index) => [entry.id, index]));
+    return [...expandedSummaryIds]
+      .filter((entryId) => entryOrder.has(entryId))
+      .sort((left, right) => (
+        (entryOrder.get(left) ?? Number.MAX_SAFE_INTEGER) -
+        (entryOrder.get(right) ?? Number.MAX_SAFE_INTEGER)
+      ));
+  }, [mergedEntries, expandedSummaryIds]);
+  const expandedSummaryIdsRef = useRef<readonly string[]>([]);
+  expandedSummaryIdsRef.current = sortedExpandedSummaryIds;
 
   const refreshStickyState = useCallback(() => {
     const container = stickyScrollContainerRef.current;
@@ -1356,7 +1386,11 @@ export function ProcessBlock({
       if (row.classList.contains("expanded")) nextExpandedThinkingIds.add(entryId);
     }
 
-    setProcessStuck(messageInViewport && (processStuckNow || nextExpandedThinkingIds.size > 0));
+    setProcessStuck(messageInViewport && (
+      processStuckNow ||
+      nextExpandedThinkingIds.size > 0 ||
+      expandedSummaryIdsRef.current.length > 0
+    ));
     setExpandedThinkingIds((prev) => {
       if (prev.size === nextExpandedThinkingIds.size && [...prev].every((id) => nextExpandedThinkingIds.has(id))) {
         return prev;
@@ -1402,12 +1436,12 @@ export function ProcessBlock({
 
   useEffect(() => {
     refreshStickyState();
-  }, [expandThinkingWhileRunning, mergedEntries, processRunning, refreshStickyState]);
+  }, [expandThinkingWhileRunning, mergedEntries, processRunning, expandedSummaryIds, refreshStickyState]);
 
   useEffect(() => {
     const container = stickyScrollContainerRef.current;
     if (container) updateStickyStackLayout(container);
-  }, [processStuck, expandedThinkingIds]);
+  }, [processStuck, expandedThinkingIds, expandedSummaryIds]);
 
   useEffect(() => () => {
     const container = stickyScrollContainerRef.current;
@@ -1443,6 +1477,31 @@ export function ProcessBlock({
     });
   }, [messageId, onToggleEntry]);
 
+  /**
+   * 从吸顶轨道收起一条展开的操作摘要（「标准」档合并的命令/查看/修改）。
+   * 折叠后摘要标题仍在视野内就保持原位；已经滚出视野时滚到视口上 1/3 处，
+   * 与思考吸顶按钮的收起行为保持一致。
+   */
+  const collapseOperationSummary = useCallback((entryId: string) => {
+    const container = stickyScrollContainerRef.current;
+    const summary = container
+      ? Array.from(container.querySelectorAll<HTMLElement>(".chat-process-operation-summary"))
+        .find((element) => element.dataset.operationSummaryId === entryId) || null
+      : null;
+    toggleOperationSummary(entryId);
+    if (!container || !summary) return;
+    // 折叠会改变行高，等 React 提交后再按新布局判断摘要标题的位置。
+    requestAnimationFrame(() => {
+      if (!summary.isConnected) return;
+      const containerRect = container.getBoundingClientRect();
+      const nextTop = summary.getBoundingClientRect().top;
+      const inViewport = nextTop >= containerRect.top && nextTop <= containerRect.bottom;
+      if (inViewport) return;
+      const targetTop = containerRect.top + containerRect.height / 3;
+      container.scrollTop += nextTop - targetTop;
+    });
+  }, [toggleOperationSummary]);
+
   const stickyLocator = (
       <div
         ref={stickyElementRef}
@@ -1452,6 +1511,34 @@ export function ProcessBlock({
         data-visible={processStuck ? "true" : "false"}
       >
         <div className="chat-process-sticky-inner">
+          {sortedExpandedSummaryIds.length > 0 && (
+            <div className="chat-process-sticky-operation-list" aria-label="已展开的操作详情">
+              {sortedExpandedSummaryIds.map((entryId) => (
+                <button
+                  key={entryId}
+                  type="button"
+                  className="chat-process-sticky-operation"
+                  data-operation-summary-id={entryId}
+                  title="收起合并的操作详情"
+                  aria-label="收起合并的操作详情"
+                  onClick={() => collapseOperationSummary(entryId)}
+                >
+                  {/* 与摘要行相同的三条横线图标：表示这是那批合并操作的收起入口。 */}
+                  <svg
+                    aria-hidden="true"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                  >
+                    <path d="M4 7h16M4 12h16M4 17h16" strokeLinecap="round" />
+                  </svg>
+                </button>
+              ))}
+            </div>
+          )}
           {sortedExpandedThinkingIds.length > 0 && (
             <div className="chat-process-sticky-thinking-list" aria-label="已展开的思考">
               {sortedExpandedThinkingIds.map((entryId, index) => (

@@ -161,22 +161,17 @@
 }
 
 .token-usage-name {
-  display: inline-block;
-  max-width: 100%;
+  display: block;
   overflow: hidden;
   color: var(--text-primary);
   text-overflow: ellipsis;
-  vertical-align: bottom;
+  white-space: nowrap;
 }
 
-.token-usage-detail {
-  display: block;
-  overflow: hidden;
-  margin-top: 1px;
+/* 渠道名是前缀，压成次要色；模型名保持主色，单行内仍有层级。 */
+.token-usage-provider {
   color: var(--text-tertiary, var(--text-secondary));
-  font-size: 10px;
   font-weight: 400;
-  text-overflow: ellipsis;
 }
 
 .token-usage-empty {

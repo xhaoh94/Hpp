@@ -407,7 +407,10 @@ export function usePendingUIResponseActions({
 
     flushSync(() => {
       setPendingUIResponseState(null);
-      finishPendingQuestionTurn(targetSessionId, pendingResponse);
+      // 确认类交互（权限、项目 Agent 审批）发生在工具执行过程中。只关闭
+      // 这条待答记录，不能把整个助手过程标记为结束：当前回合仍在跑，
+      // 并行中的 foreground 子任务也不应该被一起改成完成/中断。
+      finishPendingQuestionEntry(targetSessionId, pendingResponse);
     });
 
     await sendPendingUIResponse(targetSessionId, pendingResponse, getUIResponsePayload({
@@ -421,7 +424,6 @@ export function usePendingUIResponseActions({
     addMessage,
     failPendingQuestionTurn,
     finishPendingQuestionEntry,
-    finishPendingQuestionTurn,
     sendPendingUIResponse,
     setPendingUIResponseState,
   ]);

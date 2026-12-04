@@ -18,8 +18,10 @@ import { createHppTodoExtension, TODO_GUIDANCE, TODO_TOOL_NAME } from "./todo-ex
 import { installTransientProviderRetry } from "./transient-provider-retry.mjs";
 import { createShellSessions } from "./shell-sessions.mjs";
 import {
+  createModelMaxOutputIndex,
   loadHppContextWindowIndex,
   resolveHppContextWindow,
+  resolveModelMaxOutput,
 } from "./model-context-window.mjs";
 
 // stdout 是协议通道（一行一个 JSON）。第三方 Pi 扩展或依赖的 console.log 会
@@ -44,6 +46,10 @@ const BUILTIN_SUBAGENT_PROMPT_DIR = join(fileURLToPath(new URL(".", import.meta.
 // outsideProject 判定，由用户决定。
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "present_files", TODO_TOOL_NAME, "subagent_wait", "subagent_stop"]);
 const MUTATING_TOOLS = new Set(["edit", "write"]);
+// 委派型工具不直接读写文件；子任务内部的每个工具还会再走自己的权限桥。
+// auto 模式再问一次会让每次派发都弹窗；多个 subagent 调用并行时，这些
+// 弹窗还会挤占同一会话唯一的待答 UI 槽位。
+const DELEGATION_TOOLS = new Set(["subagent", "subagent_send"]);
 const PLAN_READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 // codemode 必须显式拉黑，不能靠「不在只读白名单里」兜底：它在 QuickJS 沙箱里用
 // ctx.executeTool() 调工具，脚本内部的写操作是一次新的嵌套 tool_call，绕过对
@@ -268,71 +274,111 @@ let activeHppPresentExtension = null;
 let activeHppTodoExtension = null;
 let activeEventBus = null;
 const pendingSubagentUIRequests = new Map();
+// 同一会话的宿主只维护一个待答 UI。多个子 Agent 并行申请权限时，后到的
+// 请求会覆盖先到的，先到的子进程就永远等不到 extension_ui_response。
+// 这里在 worker 侧排队，一次只把一个子 Agent 的请求暴露给宿主。
+const subagentUIRequestQueue = [];
+let activeSubagentUIRequestId = null;
+
+const sendNextSubagentUIRequest = () => {
+  if (activeSubagentUIRequestId) return;
+  while (subagentUIRequestQueue.length > 0) {
+    const requestId = subagentUIRequestQueue.shift();
+    const pending = pendingSubagentUIRequests.get(requestId);
+    if (!pending) continue;
+    activeSubagentUIRequestId = requestId;
+    send({ type: "extension_ui_request", request: pending.hostRequest });
+    return;
+  }
+};
+
+// 应答处理完后让出一条路径给下一个请求，确保 ui_response_done 先写出去。
+const scheduleNextSubagentUIRequest = () => {
+  setTimeout(sendNextSubagentUIRequest, 0);
+};
 
 const requestSubagentUI = (request, context = {}) => {
   const childRequestId = request?.id !== undefined && request?.id !== null
     ? String(request.id)
     : randomUUID();
   const requestId = `pi-subagent-ui-${randomUUID()}`;
+  const hostRequest = {
+    ...request,
+    id: requestId,
+    requestId,
+    source: "pi-subagent",
+    subagentAgent: context.agent,
+    subagentTask: context.task,
+    subagentStep: context.step,
+  };
   return new Promise((resolve) => {
     pendingSubagentUIRequests.set(requestId, {
       resolve,
       childRequestId,
       ownerId: context.ownerId,
       request,
+      hostRequest,
     });
-    send({
-      type: "extension_ui_request",
-      request: {
-        ...request,
-        id: requestId,
-        requestId,
-        source: "pi-subagent",
-        subagentAgent: context.agent,
-        subagentTask: context.task,
-        subagentStep: context.step,
-      },
-    });
+    subagentUIRequestQueue.push(requestId);
+    sendNextSubagentUIRequest();
   });
 };
 
-const handleSubagentUIResponse = (response) => {
-  const requestId = response?.id !== undefined && response?.id !== null ? String(response.id) : "";
-  const pending = requestId ? pendingSubagentUIRequests.get(requestId) : undefined;
+const resolveSubagentUIRequest = (requestId, response) => {
+  const pending = pendingSubagentUIRequests.get(requestId);
   if (!pending) return false;
   pendingSubagentUIRequests.delete(requestId);
+  const wasActive = activeSubagentUIRequestId === requestId;
+  if (wasActive) activeSubagentUIRequestId = null;
   pending.resolve({
     ...response,
     id: pending.childRequestId,
   });
+  if (wasActive) scheduleNextSubagentUIRequest();
   return true;
 };
 
+const handleSubagentUIResponse = (response) => {
+  const requestId = response?.id !== undefined && response?.id !== null ? String(response.id) : "";
+  return requestId ? resolveSubagentUIRequest(requestId, response) : false;
+};
+
 const dismissSubagentUIRequests = (ownerId, reason = "dismissed") => {
+  let releasedActive = false;
   for (const [requestId, pending] of [...pendingSubagentUIRequests.entries()]) {
     if (ownerId && pending.ownerId !== ownerId) continue;
     pendingSubagentUIRequests.delete(requestId);
+    const wasActive = activeSubagentUIRequestId === requestId;
+    if (wasActive) {
+      activeSubagentUIRequestId = null;
+      releasedActive = true;
+    }
     pending.resolve({
       id: pending.childRequestId,
       cancelled: true,
       reason,
     });
-    send({
-      type: "process_event",
-      id: requestId,
-      requestId,
-      entryType: "question",
-      kind: "question",
-      title: "子 Agent 交互已取消",
-      detail: {
-        ...pending.request,
-        source: "pi-subagent",
-        reason,
-      },
-      state: "interrupted",
-      phase: "completed",
-    });
+    // 只有已经暴露给宿主的那个请求需要补一条可见的取消记录；排队中的
+    // 请求从未展示过，再发 process_event 只会在聊天里多出空问卷。
+    if (wasActive) {
+      send({
+        type: "process_event",
+        id: requestId,
+        requestId,
+        entryType: "question",
+        kind: "question",
+        title: "子 Agent 交互已取消",
+        detail: {
+          ...pending.request,
+          source: "pi-subagent",
+          reason,
+        },
+        state: "interrupted",
+        phase: "completed",
+      });
+    }
   }
+  if (releasedActive) scheduleNextSubagentUIRequest();
 };
 
 // 「已入队、还没真正交付给 agent」的引导统一看 queuedGuidances：
@@ -1024,6 +1070,7 @@ const shouldRequestPiToolPermission = (event) => {
     return outsideProject || !READ_ONLY_TOOLS.has(toolName);
   }
   if (outsideProject) return true;
+  if (DELEGATION_TOOLS.has(toolName)) return false;
   if (READ_ONLY_TOOLS.has(toolName) || MUTATING_TOOLS.has(toolName)) return false;
   if (toolName === "bash") {
     const command = String(isRecord(event?.input) ? event.input.command || "" : "");
@@ -2471,11 +2518,12 @@ const isCompleteThinkingLevelMap = (map) =>
 const countNullThinkingLevels = (map) =>
   PI_STANDARD_THINKING_LEVELS.filter((level) => map[level] === null).length;
 
-// Lazy index of the SDK's built-in catalogue context windows. Hpp-synced
-// models.json entries for custom channels carry only id/name/reasoning/input,
-// so pi reports pi's 128k default for them. When a configured model id also
-// exists in the built-in catalogue, adopt the catalogue window so custom
-// channels compact on the upstream model's real limit.
+// Lazy index of the SDK's built-in catalogue: context windows and max output
+// tokens. Hpp-synced models.json entries for custom channels carry only
+// id/name/reasoning/input, so pi reports pi's 128k context default and 16k
+// output default for them. When a configured model id also exists in the
+// built-in catalogue, adopt the catalogue values so custom channels compact on
+// the upstream model's real limit and don't truncate long responses at 16k.
 //
 // Hpp 自己的统一目录（models.dev，口径取输入上限）优先于 pi 的 catalogue：
 // pi 的 catalogue 存的是总窗口且同一 id 跨 provider 取了最大值，比真实可用
@@ -2483,7 +2531,6 @@ const countNullThinkingLevels = (map) =>
 // 否则「显示 272k、内部按 400k 触发」。目录读不到时才退回 pi 的 catalogue。
 const CATALOGUE_WINDOW_IGNORED_PROVIDERS = ["cloudflare-workers-ai", "cloudflare-ai-gateway"];
 const CATALOGUE_DEFAULT_CONTEXT_WINDOW = 128000;
-const CATALOGUE_DEFAULT_MAX_TOKENS = 16384;
 let builtinContextWindows = null;
 let builtinContextWindowsFailed = false;
 
@@ -2499,7 +2546,7 @@ const getBuiltinContextWindows = async () => {
     if (typeof sdk?.ModelRuntime?.create !== "function" || typeof sdk?.ModelRegistry !== "function") {
       // 没有 SDK catalogue 不等于没有窗口：Hpp 目录命中时照样按它压缩。
       builtinContextWindows = hppIndex
-        ? { windows: new Map(), providerIds: new Set(), hppIndex }
+        ? { windows: new Map(), maxOutputs: new Map(), providerIds: new Set(), hppIndex }
         : null;
       if (!builtinContextWindows) builtinContextWindowsFailed = true;
       return builtinContextWindows;
@@ -2507,9 +2554,12 @@ const getBuiltinContextWindows = async () => {
     // modelsPath: null keeps only the built-in catalogue (no custom models.json).
     const runtime = await sdk.ModelRuntime.create({ modelsPath: null });
     const registry = new sdk.ModelRegistry(runtime);
+    const models = registry.getAll?.() || [];
     const windows = new Map();
+    // 输出上限单独建索引：同一模型跨 provider 取最大值，是模型能力。
+    const maxOutputs = createModelMaxOutputIndex(models);
     const providerIds = new Set();
-    for (const model of registry.getAll?.() || []) {
+    for (const model of models) {
       if (!isRecord(model) || !model.id) continue;
       const provider = String(model.provider || "");
       providerIds.add(provider);
@@ -2520,12 +2570,12 @@ const getBuiltinContextWindows = async () => {
       const key = String(model.id).toLowerCase();
       if (window > (windows.get(key) || 0)) windows.set(key, window);
     }
-    builtinContextWindows = { windows, providerIds, hppIndex };
+    builtinContextWindows = { windows, maxOutputs, providerIds, hppIndex };
     return builtinContextWindows;
   } catch {
     // SDK catalogue 建不起来时，只要 Hpp 目录可用就继续按它压缩。
     builtinContextWindows = hppIndex
-      ? { windows: new Map(), providerIds: new Set(), hppIndex }
+      ? { windows: new Map(), maxOutputs: new Map(), providerIds: new Set(), hppIndex }
       : null;
     if (!builtinContextWindows) builtinContextWindowsFailed = true;
     return builtinContextWindows;
@@ -2539,7 +2589,15 @@ const resolveCatalogueWindow = (catalogue, providerId, modelId) => {
   return catalogue.windows.get(String(modelId).toLowerCase()) || 0;
 };
 
-/** Rebuild one channel's model list with catalogue-resolved context windows. */
+/**
+ * 某个渠道模型最终采用的输出上限：models.json 声明优先，其次按模型 id
+ * （含 `vendor/` 前缀、`:free` 等发布后缀的候选写法）从 pi 内置目录解析。
+ * 解析不到返回 0，由调用方决定不要再写死一个默认值。
+ */
+const resolveCatalogueMaxTokens = (catalogue, modelId) =>
+  resolveModelMaxOutput(catalogue.maxOutputs, modelId);
+
+/** Rebuild one channel's model list with catalogue-resolved context windows and output limits. */
 const buildCatalogueWindowModels = (providerId, providerConfig, catalogue) => {
   const definitions = isRecord(providerConfig) && Array.isArray(providerConfig.models) ? providerConfig.models : [];
   const overrides = isRecord(providerConfig?.modelOverrides) ? providerConfig.modelOverrides : {};
@@ -2548,6 +2606,8 @@ const buildCatalogueWindowModels = (providerId, providerConfig, catalogue) => {
     if (!isRecord(definition) || typeof definition.id !== "string" || !definition.id) continue;
     const override = isRecord(overrides[definition.id]) ? overrides[definition.id] : undefined;
     const declared = Number(definition.contextWindow) || Number(override?.contextWindow) || 0;
+    const declaredMaxTokens = Number(definition.maxTokens) || Number(override?.maxTokens) || 0;
+    const maxTokens = declaredMaxTokens || resolveCatalogueMaxTokens(catalogue, definition.id);
     const thinkingLevelMap = definition.thinkingLevelMap ?? override?.thinkingLevelMap;
     const samplingParams = definition.samplingParams ?? override?.samplingParams;
     const compat = definition.compat ?? override?.compat;
@@ -2559,7 +2619,9 @@ const buildCatalogueWindowModels = (providerId, providerConfig, catalogue) => {
       cost: definition.cost ?? override?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       // 目录优先（与 Hpp 界面/阈值分母同一个数），目录没收录的私有模型才用声明值。
       contextWindow: resolveCatalogueWindow(catalogue, providerId, definition.id) || declared || CATALOGUE_DEFAULT_CONTEXT_WINDOW,
-      maxTokens: definition.maxTokens ?? override?.maxTokens ?? CATALOGUE_DEFAULT_MAX_TOKENS,
+      // 输出上限同理：声明值 → 内置目录。目录也没有就不写字段，交给 pi 的模型 schema，
+      // 不再由 Hpp 统一兜底成 16K（会把支持 128K/384K 输出的模型提前截断）。
+      ...(maxTokens > 0 ? { maxTokens } : {}),
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       ...(samplingParams ? { samplingParams } : {}),
       ...(compat ? { compat } : {}),
@@ -2570,18 +2632,20 @@ const buildCatalogueWindowModels = (providerId, providerConfig, catalogue) => {
 
 /**
  * Re-register every custom (non built-in) channel from models.json with
- * context windows resolved from Hpp's unified catalogue (pi's own catalogue as
- * fallback). Runs once per worker start-up, after the registry loaded
- * models.json and before the session is created, so pi's own auto-compaction
- * triggers on the same denominator Hpp displays instead of pi's 128k default.
- * Channels and models neither catalogue knows keep the declared window.
+ * context windows and output limits resolved from the catalogues (Hpp's
+ * unified catalogue first, pi's built-in catalogue as fallback). Runs once per
+ * worker start-up, after the registry loaded models.json and before the session
+ * is created, so pi's own auto-compaction triggers on the same denominator Hpp
+ * displays instead of pi's 128k default, and long responses aren't capped at
+ * pi's 16k schema default when the model supports more.
+ * Channels and models neither catalogue knows keep the declared values.
  */
 const applyCatalogueContextWindows = async (modelRuntime) => {
   try {
     if (!modelRuntime || typeof modelRuntime.registerProvider !== "function") return;
     const catalogue = await getBuiltinContextWindows();
     if (!catalogue) return;
-    if (!catalogue.hppIndex && catalogue.windows.size === 0) return;
+    if (!catalogue.hppIndex && catalogue.windows.size === 0 && catalogue.maxOutputs.size === 0) return;
     const configPath = join(sdk.getAgentDir(), "models.json");
     const config = JSON.parse(readFileSync(configPath, "utf8"));
     const providers = isRecord(config?.providers) ? config.providers : null;

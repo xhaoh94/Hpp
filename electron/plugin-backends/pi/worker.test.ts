@@ -529,6 +529,22 @@ class FakeSession {
       this.listener?.({ type: "agent_settled" });
       return;
     }
+    if (message === "subagent-parallel-ui") {
+      this.listener?.({ type: "agent_start" });
+      const tool = this.registeredTools.find((candidate) => candidate.name === "subagent");
+      const result = await tool.execute(
+        "subagent-parallel-call",
+        { tasks: [{ agent: "worker", task: "检查认证逻辑" }, { agent: "worker", task: "检查测试覆盖" }] },
+        new AbortController().signal,
+        (update) => this.listener?.({ type: "tool_execution_update", toolName: "subagent", toolCallId: "subagent-parallel-call", partialResult: update.details }),
+        { cwd: process.cwd(), model: this.model, thinkingLevel: this.thinkingLevel, hasUI: true, ui: this.uiContext },
+      );
+      this.listener?.({ type: "tool_execution_end", toolName: "subagent", toolCallId: "subagent-parallel-call", result: result.details, isError: result.isError === true });
+      this.listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: JSON.stringify(result.details) }], stopReason: "stop" } });
+      this.listener?.({ type: "agent_end" });
+      this.listener?.({ type: "agent_settled" });
+      return;
+    }
     if (message.startsWith("tool-call:")) {
       const payload = JSON.parse(message.slice("tool-call:".length));
       this.listener?.({ type: "agent_start" });
@@ -2379,6 +2395,61 @@ describe("Pi SDK worker protocol", () => {
     }));
   }, 20_000);
 
+  it("queues concurrent child subagent permission requests instead of overwriting one", async () => {
+    const cliDir = join(runtimeRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist");
+    await mkdir(cliDir, { recursive: true });
+    await writeFile(join(cliDir, "cli.js"), [
+      "import { createInterface } from 'node:readline';",
+      "const rl = createInterface({input: process.stdin});",
+      "rl.on('line', (line) => { const command = JSON.parse(line);",
+      "if (command.type === 'prompt') { process.stdout.write(JSON.stringify({type:'extension_ui_request', id:'child-'+process.pid, method:'confirm', title:'Child permission', message:'Allow edit?'})+'\\n'); }",
+      "if (command.type === 'extension_ui_response') { const text = command.confirmed ? 'approved' : 'denied'; process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text}], stopReason:'stop', model:'test/child'}})+'\\n'); process.stdout.write(JSON.stringify({type:'agent_end'})+'\\n'); process.stdout.write(JSON.stringify({type:'agent_settled', aborted:false})+'\\n'); } });",
+    ].join("\n"), "utf8");
+
+    const worker = startWorker(runtimeRoot, agentDir);
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    await worker.waitFor((message) => message.type === "ready");
+
+    worker.send({ id: "subagent-parallel-ui", type: "prompt", message: "subagent-parallel-ui", permissionMode: "ask" });
+    const isChildPermission = (message: WorkerMessage) => (
+      message.type === "extension_ui_request"
+      && (message.request as Record<string, unknown>)?.source === "pi-subagent"
+    );
+    const first = await worker.waitFor(isChildPermission);
+    // 两个子 Agent 同时申请权限：宿主侧只能展示一个，worker 必须先排住第二个。
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(worker.messages.filter(isChildPermission)).toHaveLength(1);
+
+    const firstId = String((first.request as Record<string, unknown>).id || "");
+    worker.send({
+      id: "approve-first",
+      type: "uiResponse",
+      response: { id: firstId, confirmed: true },
+    });
+    const second = await worker.waitFor((message) => (
+      isChildPermission(message)
+      && String((message.request as Record<string, unknown>).id || "") !== firstId
+    ));
+    const secondId = String((second.request as Record<string, unknown>).id || "");
+    worker.send({
+      id: "approve-second",
+      type: "uiResponse",
+      response: { id: secondId, confirmed: true },
+    });
+
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "subagent-parallel-ui");
+    const terminal = worker.messages.filter((message) => (
+      message.type === "tool_execution_end" && message.toolCallId === "subagent-parallel-call"
+    )).at(-1);
+    expect(terminal?.result).toMatchObject({
+      results: [
+        expect.objectContaining({ output: "approved" }),
+        expect.objectContaining({ output: "approved" }),
+      ],
+    });
+  }, 20_000);
+
   it("auto-cancels a child subagent select dialog instead of asking the user", async () => {
     const cliDir = join(runtimeRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist");
     await mkdir(cliDir, { recursive: true });
@@ -2465,6 +2536,16 @@ describe("Pi SDK worker protocol", () => {
 
     worker.send({ id: "auto-edit", type: "prompt", message: "permission-edit", permissionMode: "auto" });
     await worker.waitFor((message) => message.type === "prompt_done" && message.id === "auto-edit");
+    expect(worker.messages).not.toContainEqual(expect.objectContaining({ type: "extension_ui_request" }));
+
+    // 委派工具本身不再弹权限确认：子任务里的具体工具会各自走权限桥。
+    worker.send({
+      id: "auto-subagent",
+      type: "prompt",
+      message: `tool-call:${JSON.stringify({ toolName: "subagent", input: { agent: "worker", task: "检查" } })}`,
+      permissionMode: "auto",
+    });
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "auto-subagent");
     expect(worker.messages).not.toContainEqual(expect.objectContaining({ type: "extension_ui_request" }));
 
     worker.send({ id: "ask-edit", type: "prompt", message: "permission-edit", permissionMode: "ask" });

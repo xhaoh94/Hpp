@@ -254,15 +254,18 @@ const isFailedResult = (result) =>
  * （`dist/utils/retry.js`）对齐：过载 / 限流 / 5xx / 连接层抖动。
  * 不含鉴权与配额类 —— 那是配置问题，重试只是白烧 token。
  */
-const RETRYABLE_UPSTREAM_ERROR = /overloaded|server_?busy|servers are currently busy|currently experiencing high demand|model is at capacity|rate.?limit|too many requests|\b429\b|\b5\d\d\b|temporarily unavailable|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i;
+const RETRYABLE_UPSTREAM_ERROR = /overloaded|server_?busy|servers are currently busy|currently experiencing high demand|model is at capacity|rate.?limit|too many requests|too many concurrent|concurrency limit|\b429\b|\b5\d\d\b|temporarily unavailable|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed|request aborted|\u8d1f\u8f7d\u8fc7\u9ad8|\u8d1f\u8f7d\u5df2\u9971\u548c|\u4e0a\u6e38\u7e41\u5fd9|\u670d\u52a1\u7e41\u5fd9|\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41|\u9650\u6d41|\u5e76\u53d1(?:\u9650\u5236|\u5df2\u6ee1|\u8d85\u9650)|\u7a0d\u540e\u91cd\u8bd5|\u8bf7\u91cd\u8bd5|\u8fde\u63a5\u8d85\u65f6|\u8bf7\u6c42\u8d85\u65f6|\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528|\u4e0a\u6e38(?:\u9519\u8bef|\u5931\u8d25)/i;
 
 /** 重试间隔（先短后长），实际等待再叠加 0~50% 抖动。 */
 const SUBAGENT_RETRY_DELAYS_MS = [15_000, 45_000];
 
-const isRetryableSubagentFailure = (result) => {
+const isRetryableSubagentFailure = (result, signal) => {
   if (!result || !isFailedResult(result)) return false;
-  // 中断与超时跟上游无关，重试只会把等待再来一遍。
-  if (result.stopReason === "aborted" || result.stopReason === "timeout") return false;
+  // 父级 signal 已经 aborted = 用户/宿主主动停的，重试只会把等待再来一遍。
+  if (signal?.aborted) return false;
+  // 超时是 Hpp 自己设的预算；没有 errorMessage 的 abort 也当用户取消处理。
+  if (result.stopReason === "timeout") return false;
+  if (result.stopReason === "aborted" && !nonEmptyString(result.errorMessage)) return false;
   const text = nonEmptyString(result.errorMessage) || nonEmptyString(result.stderr);
   return Boolean(text) && RETRYABLE_UPSTREAM_ERROR.test(text);
 };
@@ -405,6 +408,28 @@ const getModelName = (model) => {
   const id = nonEmptyString(model.id || model.modelID || model.modelId || model.name);
   if (provider && id) return `${provider}/${id}`;
   return id || provider;
+};
+
+/**
+ * 子进程回报的模型名归一化。
+ *
+ * Pi 的 assistant message 常把 provider 单独放在 message.provider，model 只有
+ * 裸 id。只存裸 id 会让后续 subagent_send 拿它去池校验，报「不在池内」，
+ * 而池里明明有同一个 provider/model。这里优先拼回完整标识。
+ */
+const normalizeReportedModel = (reported, provider, current) => {
+  const model = nonEmptyString(reported);
+  const providerName = nonEmptyString(provider);
+  const currentModel = nonEmptyString(current);
+  if (!model) return currentModel;
+  if (providerName) {
+    return model.startsWith(`${providerName}/`) ? model : `${providerName}/${model}`;
+  }
+  if (model.includes("/")) return model;
+  if (currentModel && currentModel.includes("/") && currentModel.endsWith(`/${model}`)) {
+    return currentModel;
+  }
+  return model;
 };
 
 const OPTIONAL_SUBAGENT_PACKAGE_ADAPTERS = {
@@ -897,8 +922,11 @@ const runSingleAgent = async ({
           aborted = true;
           // 回答已经写完时，这次取消只打在收尾上：保留 completed。
           if (!completedAnswer) {
-            result.stopReason = "aborted";
-            result.errorMessage = "子 Agent 已中断";
+            // Pi 也可能因上游流断开/内部重试耗尽而 abort，这时最后一条
+            // message 已经带着真正的 errorMessage；不能统一盖成「已中断」，
+            // 否则既看不到原因，也会让外层把可重试的网络错误误判成用户取消。
+            result.stopReason = result.stopReason === "error" ? "error" : "aborted";
+            result.errorMessage = result.errorMessage || "子 Agent 已中断";
           }
         }
         requestRpcExit();
@@ -998,7 +1026,11 @@ const runSingleAgent = async ({
           result.usage.cacheWrite += Number(usage.cacheWrite) || 0;
           result.usage.cost += Number(usage.cost?.total) || 0;
           result.usage.contextTokens = Number(usage.totalTokens) || result.usage.contextTokens;
-          result.model = nonEmptyString(message.model) || result.model || dispatchDefaults.model;
+          result.model = normalizeReportedModel(
+            message.model,
+            message.provider || message.providerId || message.modelProvider,
+            result.model || dispatchDefaults.model,
+          );
           const nextStopReason = nonEmptyString(message.stopReason);
           const nextErrorMessage = nonEmptyString(message.errorMessage);
           if (nextStopReason) result.stopReason = nextStopReason;
@@ -1131,8 +1163,8 @@ const runSingleAgent = async ({
         result.exitCode = 0;
       } else {
         result.exitCode = 1;
-        result.stopReason = "aborted";
-        result.errorMessage = "子 Agent 已中断";
+        result.stopReason = result.stopReason === "error" ? "error" : "aborted";
+        result.errorMessage = result.errorMessage || "子 Agent 已中断";
         if (result.liveOutput) result.output = result.liveOutput;
       }
     } else if (!result.stopReason && exitCode !== 0) {
@@ -1159,8 +1191,8 @@ const runSingleAgent = async ({
   } catch (error) {
     if (signal?.aborted || aborted) {
       result.exitCode = 1;
-      result.stopReason = "aborted";
-      result.errorMessage = "子 Agent 已中断";
+      result.stopReason = result.stopReason === "error" ? "error" : "aborted";
+      result.errorMessage = result.errorMessage || "子 Agent 已中断";
     } else {
       result.exitCode = 1;
       result.stopReason = "error";
@@ -1273,6 +1305,27 @@ const clampInteger = (value, min, max, fallback) => {
 const getPoolEntry = (config, model) => (
   model ? (config.pool || []).find((entry) => entry.model === model) : undefined
 );
+
+/**
+ * 把裸模型 id 归一到池内的 `provider/model`。
+ *
+ * Pi 的 assistant message 经常只报 `model: "gpt-6.1-sol"`，不带 provider；
+ * 调度方或续聊会把这个裸 id 再传回来。直接按字符串校验会报「不在池内」，
+ * 但其实池里就有唯一的 `ylk/gpt-6.1-sol`。只有唯一后缀匹配才归一，
+ * 同名模型跨渠道时仍然要求显式写全，避免选错渠道。
+ */
+const resolvePoolModel = (config, model) => {
+  const requested = nonEmptyString(model);
+  if (!requested) return undefined;
+  const direct = getPoolEntry(config, requested);
+  if (direct) return direct;
+  if (requested.includes("/")) return undefined;
+  const matches = (config.pool || []).filter((entry) => {
+    const separator = entry.model.indexOf("/");
+    return separator > 0 && entry.model.slice(separator + 1) === requested;
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+};
 
 /**
  * 子 Agent 的起始模型。
@@ -2299,6 +2352,10 @@ export const createHppSubagentExtension = (options = {}) => {
         const pool = effectiveSubagentConfig.pool || [];
         const poolActive = effectiveSubagentConfig.poolEnabled !== false;
         const requestedModel = item.model;
+        const requestedPoolEntry = requestedModel
+          ? resolvePoolModel(effectiveSubagentConfig, requestedModel)
+          : undefined;
+        const normalizedRequestedModel = requestedPoolEntry?.model || requestedModel;
         // 池关着却收到 model：说明调度方看的是旧说明，或它在替用户做主张。
         // 明确拒绝，别让它以为换了模型其实没换。
         if (requestedModel && !poolActive) {
@@ -2321,7 +2378,7 @@ export const createHppSubagentExtension = (options = {}) => {
         }
         // 池外模型直接拒绝，而不是悄悄退回默认：调度方会以为换了模型，
         // 结果和预期对不上却查不出原因。
-        if (requestedModel && poolActive && !getPoolEntry(effectiveSubagentConfig, requestedModel)) {
+        if (requestedModel && poolActive && !requestedPoolEntry) {
           const result = {
             agent: item.agent,
             agentSource: agent.source,
@@ -2341,7 +2398,7 @@ export const createHppSubagentExtension = (options = {}) => {
         }
         // agent markdown 里钉死的 model 优先，且不接受按任务改：这类 agent 往往是
         // 专精用途（视觉、特定渠道），让调度方随手覆盖反而会把它弄坏。
-        if (agent.model && requestedModel && requestedModel !== agent.model) {
+        if (agent.model && normalizedRequestedModel && normalizedRequestedModel !== agent.model) {
           const result = {
             agent: item.agent,
             agentSource: agent.source,
@@ -2360,7 +2417,7 @@ export const createHppSubagentExtension = (options = {}) => {
           return result;
         }
         const configuredModel = agent.model
-          || requestedModel
+          || normalizedRequestedModel
           || resolveConfiguredModel(effectiveSubagentConfig, dispatchDefaults.model);
         const effectiveAgent = !configuredModel || configuredModel === agent.model
           ? agent
@@ -2613,7 +2670,7 @@ export const createHppSubagentExtension = (options = {}) => {
         });
         let result = await run(item, step, update, runKey, runSignal, withDeadline({ attempt: 0 }));
         let attempt = 0;
-        while (attempt < retryDelaysMs.length && isRetryableSubagentFailure(result)) {
+        while (attempt < retryDelaysMs.length && isRetryableSubagentFailure(result, runSignal)) {
           const next = attempt + 1;
           // 写进 currentActivity，并行/链式/单个三条路径的进度文案都会把它带出来。
           result.currentActivity = `上游错误，等待第 ${next}/${retryDelaysMs.length} 次重试…`;
@@ -3409,6 +3466,8 @@ export const createHppSubagentExtension = (options = {}) => {
         return { content: [{ type: "text", text: "隔离工作区正在合并，完成后可续聊。" }], isError: true };
       }
       const requestedModel = nonEmptyString(params.model);
+      const requestedPoolEntry = requestedModel ? resolvePoolModel(config, requestedModel) : undefined;
+      const normalizedRequestedModel = requestedPoolEntry?.model || requestedModel;
       const poolActive = config.poolEnabled !== false;
       const pool = config.pool || [];
       if (requestedModel && !poolActive) {
@@ -3418,14 +3477,14 @@ export const createHppSubagentExtension = (options = {}) => {
           isError: true,
         };
       }
-      if (requestedModel && poolActive && !getPoolEntry(config, requestedModel)) {
+      if (requestedModel && poolActive && !requestedPoolEntry) {
         return {
           content: [{ type: "text", text: `模型 ${requestedModel} 不在模型池内。当前可用：${pool.map((item) => item.model).join("、") || "（未配置模型池）"}` }],
           details: buildBackgroundDetails([entry]),
           isError: true,
         };
       }
-      if (entry.agentPinnedModel && requestedModel && requestedModel !== entry.agentPinnedModel) {
+      if (entry.agentPinnedModel && normalizedRequestedModel && normalizedRequestedModel !== entry.agentPinnedModel) {
         return {
           content: [{ type: "text", text: `agent ${entry.agent} 的 markdown 里钉死了 model（${entry.agentPinnedModel}），续聊也不能换。` }],
           details: buildBackgroundDetails([entry]),
@@ -3434,11 +3493,11 @@ export const createHppSubagentExtension = (options = {}) => {
       }
       // 换模型前做窗口检查：上一轮上下文已吃掉新窗口 80% 以上时，
       // 续聊会立刻触发压缩或直接超限，不如让主 Agent 换更大的窗口。
-      if (requestedModel && requestedModel !== entry.model && typeof getModelMeta === "function") {
+      if (normalizedRequestedModel && normalizedRequestedModel !== entry.model && typeof getModelMeta === "function") {
         try {
-          const separator = requestedModel.indexOf("/");
-          const provider = separator > 0 ? requestedModel.slice(0, separator) : requestedModel;
-          const modelId = separator > 0 ? requestedModel.slice(separator + 1) : "";
+          const separator = normalizedRequestedModel.indexOf("/");
+          const provider = separator > 0 ? normalizedRequestedModel.slice(0, separator) : normalizedRequestedModel;
+          const modelId = separator > 0 ? normalizedRequestedModel.slice(separator + 1) : "";
           const meta = modelId ? getModelMeta(provider, modelId) : undefined;
           const contextWindow = Number(meta?.contextWindow) || 0;
           const used = Number(entry.lastRoundUsage?.contextTokens) || Number(entry.usage?.contextTokens) || 0;
@@ -3446,7 +3505,7 @@ export const createHppSubagentExtension = (options = {}) => {
             return {
               content: [{
                 type: "text",
-                text: `不能续聊到 ${requestedModel}：上一轮已用约 ${Math.round(used / 1000)}k token，超过该模型 ${Math.round(contextWindow / 1000)}k 窗口的 80%。请换一个窗口更大的模型，或重新派发任务。`,
+                text: `不能续聊到 ${normalizedRequestedModel}：上一轮已用约 ${Math.round(used / 1000)}k token，超过该模型 ${Math.round(contextWindow / 1000)}k 窗口的 80%。请换一个窗口更大的模型，或重新派发任务。`,
               }],
               details: buildBackgroundDetails([entry]),
               isError: true,
@@ -3460,14 +3519,14 @@ export const createHppSubagentExtension = (options = {}) => {
       // 默认沿用上一轮模型；只有它仍在池内时才能当成显式 model 传下去。
       // 池为空或上一轮走的是「跟随主 Agent」时，传 model 会被运行时的池校验拒绝，
       // 这时留空让 run 重新按「池首项 / 主 Agent 模型」解析。
-      const previousPoolModel = entry.model && poolActive && getPoolEntry(config, entry.model)
-        ? entry.model
+      const previousPoolModel = entry.model && poolActive
+        ? resolvePoolModel(config, entry.model)?.model
         : undefined;
       const chosenModel = entry.agentPinnedModel
         ? undefined
-        : (requestedModel || previousPoolModel);
-      const crossProvider = requestedModel
-        && splitModelProvider(requestedModel) !== splitModelProvider(entry.model);
+        : (normalizedRequestedModel || previousPoolModel);
+      const crossProvider = normalizedRequestedModel
+        && splitModelProvider(normalizedRequestedModel) !== splitModelProvider(entry.model);
       const runInBackground = params.background !== false;
       const controller = new AbortController();
       entry.controller = controller;

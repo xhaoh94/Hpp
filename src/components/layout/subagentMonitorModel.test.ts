@@ -6,6 +6,7 @@ import {
   BACKGROUND_SUBAGENT_STALL_MS,
   collectRunningSubagents,
   collectSubagents,
+  computeSubagentMonitorWidth,
   formatIdleAgo,
   formatSubagentCost,
   formatSubagentModel,
@@ -166,13 +167,15 @@ describe("subagent monitor panel layout", () => {
   it("keeps list rows single-line with only label and elapsed time", () => {
     const monitor = readFileSync(resolve(process.cwd(), "src/components/layout/SubagentMonitor.tsx"), "utf8");
     // 列表项不再渲染 token 统计（详情区仍有）。
-    const listBlock = monitor.slice(monitor.indexOf("<ul className=\"subagent-monitor-list\">"), monitor.indexOf("</ul>"));
+    const listBlock = monitor.slice(monitor.indexOf('className="subagent-monitor-list"'), monitor.indexOf("</ul>"));
     expect(listBlock).not.toContain("subagent-monitor-item-main");
     expect(listBlock).not.toContain("subagent-monitor-item-usage");
     expect(listBlock).toContain("subagent-monitor-item-label");
     expect(listBlock).not.toContain("subagent-monitor-item-time");
-    // 页签自动换行、所有子任务可见，不横向滚动（滚动条时隐时现会抖）。
-    expect(rule(".subagent-monitor-list")).toContain("flex-wrap: wrap");
+    // 每行固定最多 3 个页签，三列等宽；第 4 个起自动换行，不横向滚动。
+    expect(rule(".subagent-monitor-list")).toContain("display: grid");
+    expect(rule(".subagent-monitor-list")).toContain("grid-template-columns: repeat(3, minmax(0, max-content))");
+    expect(rule(".subagent-monitor-list")).toContain("justify-content: start");
     expect(rule(".subagent-monitor-list")).not.toContain("overflow-x");
     expect(rule(".subagent-monitor-item")).toContain("width: auto");
     expect(css).not.toContain(".subagent-monitor-item-main");
@@ -194,10 +197,21 @@ describe("subagent monitor panel layout", () => {
     expect(rule(".subagent-monitor-detail")).not.toContain("overflow-y");
   });
 
+  it("adapts the panel width to fit three tabs in one row", () => {
+    // 无测量时的首帧兜底至少 560px；打开后由组件按页签实际宽度写内联宽度。
+    expect(rule(".subagent-monitor-panel")).toContain("width: min(560px");
+    expect(rule(".subagent-monitor-panel")).toContain("max-width: calc(100vw - 40px)");
+    const monitor = readFileSync(resolve(process.cwd(), "src/components/layout/SubagentMonitor.tsx"), "utf8");
+    expect(monitor).toContain("const listRef = useRef<HTMLUListElement | null>(null)");
+    expect(monitor).toContain("computeSubagentMonitorWidth(");
+    expect(monitor).toContain("ref={listRef}");
+    expect(monitor).toContain("style={panelWidth ? { width: panelWidth } : undefined}");
+  });
+
   it("pins activity and output to single lines, drops tab time, and marks completed green", () => {
     const monitor = readFileSync(resolve(process.cwd(), "src/components/layout/SubagentMonitor.tsx"), "utf8");
     // 页签不再显示运行时间（CSS 里可能留着旧规则，查 JSX 列表块即可）。
-    const listBlock = monitor.slice(monitor.indexOf("<ul className=\"subagent-monitor-list\">"), monitor.indexOf("</ul>"));
+    const listBlock = monitor.slice(monitor.indexOf('className="subagent-monitor-list"'), monitor.indexOf("</ul>"));
     expect(listBlock).not.toContain("subagent-monitor-item-time");
     // activity 固定单行、取最后一行非空文字。
     expect(rule(".subagent-monitor-activity")).toContain("white-space: nowrap");
@@ -278,5 +292,33 @@ describe("subagent monitor panel layout", () => {
     expect(isSubagentStalled(background, BACKGROUND_SUBAGENT_STALL_MS + 1)).toBe(true);
     const foreground = subagent({ status: "running", startedAt: 1, lastActivityAt: 1 });
     expect(isSubagentStalled(foreground, SUBAGENT_STALL_MS + 1)).toBe(true);
+  });
+});
+
+describe("Subagent 监视窗宽度自适应", () => {
+  it("三个页签时加宽到一行放得下 3 个，不再排成 2 + 1", () => {
+    // 3 个 150px 页签 + 2 个间距 + 列表 padding / 面板边框 / 2px 余量。
+    expect(computeSubagentMonitorWidth([150, 150, 150], 900)).toBe(486);
+  });
+
+  it("页签超过 3 个时不再扩宽整排，而是留到下一行", () => {
+    expect(computeSubagentMonitorWidth([150, 150, 150, 150], 900)).toBe(486);
+  });
+
+  it("按三列各自最宽的页签预留宽度，避免宽标题被挤压", () => {
+    // 列 1：150/150，列 2：180，列 3：150；第 4 个回到列 1。
+    expect(computeSubagentMonitorWidth([150, 180, 150, 150], 900)).toBe(516);
+  });
+
+  it("页签很多时按一行 3 个的宽度收敛，不铺满整屏", () => {
+    expect(computeSubagentMonitorWidth(new Array(7).fill(150), 900)).toBe(486);
+  });
+
+  it("聊天区太窄时贴着可用宽度，避免被容器裁掉", () => {
+    expect(computeSubagentMonitorWidth([150, 150, 150], 400)).toBe(400);
+  });
+
+  it("页签很少时保持详情区最小可读宽度", () => {
+    expect(computeSubagentMonitorWidth([120], 900)).toBe(440);
   });
 });

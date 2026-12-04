@@ -166,3 +166,42 @@ export const formatIdleAgo = (ms: number): string => {
   if (minutes < 60) return `${minutes} 分钟前`;
   return `${Math.floor(minutes / 60)} 小时前`;
 };
+
+/** 监视窗宽度边界：详情区需要最低可读宽度，页签再多也不铺满整屏。 */
+export const SUBAGENT_MONITOR_MIN_WIDTH = 440;
+export const SUBAGENT_MONITOR_MAX_WIDTH = 680;
+
+// 与 .subagent-monitor-list 的 gap / 左右 padding 和面板边框保持一致，另留 2px
+// 余量吸收亚像素取整，避免列宽差半像素挤压页签标题。
+const SUBAGENT_MONITOR_TAB_GAP = 6;
+const SUBAGENT_MONITOR_CHROME_WIDTH = 24;
+
+/**
+ * 按页签自然宽度计算监视窗宽度。
+ *
+ * 页签列表固定最多一行 3 个，宽度按三列各自的实际内容预留；
+ * 第 4 个页签起由网格自动换行。结果夹在阅读下限、舒适上限和
+ * 聊天区可用宽度之间。
+ */
+export function computeSubagentMonitorWidth(tabWidths: number[], availableWidth: number): number {
+  const widths = tabWidths.filter((width) => Number.isFinite(width) && width > 0);
+  const available = Number.isFinite(availableWidth) && availableWidth > 0
+    ? Math.floor(availableWidth)
+    : SUBAGENT_MONITOR_MAX_WIDTH;
+  const lower = Math.min(SUBAGENT_MONITOR_MIN_WIDTH, available);
+  const upper = Math.min(SUBAGENT_MONITOR_MAX_WIDTH, available);
+  if (widths.length === 0) return lower;
+
+  // 每行最多 3 个页签，三列宽度按各自列内最宽的页签预留；
+  // 第 4 个页签起自动换到下一行，不会把面板扩成整排。
+  const columns = Math.min(3, widths.length);
+  const columnWidths = new Array<number>(columns).fill(0);
+  widths.forEach((width, index) => {
+    const column = index % columns;
+    columnWidths[column] = Math.max(columnWidths[column], width);
+  });
+  const desired = columnWidths.reduce((sum, width) => sum + width, 0)
+    + SUBAGENT_MONITOR_TAB_GAP * (columns - 1)
+    + SUBAGENT_MONITOR_CHROME_WIDTH;
+  return Math.max(lower, Math.min(desired, upper));
+}

@@ -104,7 +104,7 @@ describe("Pi built-in subagent extension", () => {
     }
   });
 
-  it("在 auto 模式下拦截高风险 bash 和未知扩展工具", async () => {
+  it("在 auto 模式下只拦截真正高风险命令，项目内编辑不再逐文件确认", async () => {
     const handlers: Array<(event: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown>> = [];
     const tools: Array<Record<string, any>> = [];
     createHppSubagentBridgeExtension({
@@ -115,7 +115,21 @@ describe("Pi built-in subagent extension", () => {
     process.env.HPP_PI_SUBAGENT_PERMISSION_MODE = "auto";
     try {
       const context = { hasUI: true, ui: { confirm: vi.fn().mockResolvedValue(false) } };
-      await expect(handlers[0]({ toolName: "bash", input: { command: "git commit -am x" } }, context))
+      // 普通开发命令和项目内 edit/write 与主 Agent 一致，不再逐条打断。
+      await expect(handlers[0]({ toolName: "bash", input: { command: "npm test" } }, context))
+        .resolves.toBeUndefined();
+      await expect(handlers[0]({ toolName: "bash", input: { command: "git status --short" } }, context))
+        .resolves.toBeUndefined();
+      await expect(handlers[0]({ toolName: "edit", input: { path: "src/a.ts" } }, context))
+        .resolves.toBeUndefined();
+      await expect(handlers[0]({ toolName: "write", input: { filePath: "src/b.ts" } }, context))
+        .resolves.toBeUndefined();
+      // 真正高风险命令、项目外路径和未知扩展工具仍需要用户确认。
+      await expect(handlers[0]({ toolName: "bash", input: { command: "git push origin main" } }, context))
+        .resolves.toMatchObject({ block: true });
+      await expect(handlers[0]({ toolName: "bash", input: { command: "rm -rf dist" } }, context))
+        .resolves.toMatchObject({ block: true });
+      await expect(handlers[0]({ toolName: "edit", input: { path: join(tmpdir(), "hpp-outside.txt") } }, context))
         .resolves.toMatchObject({ block: true });
       await expect(handlers[0]({ toolName: "custom_write_tool", input: {} }, context))
         .resolves.toMatchObject({ block: true });
@@ -382,15 +396,16 @@ describe("Pi built-in subagent extension", () => {
       subagentConfig: Record<string, unknown>,
       options: Record<string, unknown> = {},
     ) => {
+      const { cliSource = CLI_ECHO_ARGS, ...factoryOptions } = options;
       const root = await mkdtemp(join(tmpdir(), "hpp-pi-subagent-pool-test-"));
       const cliDir = join(root, "node_modules", "@earendil-works", "pi-coding-agent", "dist");
       await mkdir(cliDir, { recursive: true });
-      await writeFile(join(cliDir, "cli.js"), CLI_ECHO_ARGS, "utf8");
+      await writeFile(join(cliDir, "cli.js"), String(cliSource), "utf8");
       const factory = createHppSubagentExtension({
         packageRoot: root,
         agentDir: join(root, "agent"),
         subagentConfig,
-        ...options,
+        ...factoryOptions,
       });
       const tools: Array<Record<string, any>> = [];
       factory({ registerTool: (tool: Record<string, any>) => tools.push(tool) });
@@ -479,6 +494,67 @@ describe("Pi built-in subagent extension", () => {
           { cwd: root, hasUI: false },
         );
         expect(String(result.content[0].text)).toContain("--model|pool/deep");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("裸模型 id 能唯一匹配池内的 provider/model", async () => {
+      const { root, tools } = await createHarness({
+        enabled: true,
+        pool: [{ model: "ylk/gpt-6.1-sol" }],
+      });
+      try {
+        const result = await tools[0].execute(
+          "call-pool-bare-model",
+          { agent: "scout", task: "审查", model: "gpt-6.1-sol" },
+          new AbortController().signal,
+          undefined,
+          { cwd: root, hasUI: false },
+        );
+        expect(result.isError).toBeUndefined();
+        expect(String(result.content[0].text)).toContain("--model|ylk/gpt-6.1-sol");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("同名模型存在于多个渠道时，裸 id 不擅自选渠道", async () => {
+      const { root, tools } = await createHarness({
+        enabled: true,
+        pool: [{ model: "provider-a/gpt-6.1-sol" }, { model: "provider-b/gpt-6.1-sol" }],
+      });
+      try {
+        const result = await tools[0].execute(
+          "call-pool-ambiguous-bare-model",
+          { agent: "scout", task: "审查", model: "gpt-6.1-sol" },
+          new AbortController().signal,
+          undefined,
+          { cwd: root, hasUI: false },
+        );
+        expect(result.isError).toBe(true);
+        expect(String(result.content[0].text)).toContain("不在模型池内");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("把子进程回报的裸模型 id 拼回 provider/model", async () => {
+      const { root, tools } = await createHarness(
+        { enabled: true, pool: [{ model: "ylk/gpt-6.1-sol" }] },
+        {
+          cliSource: "process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text:'ok'}], stopReason:'stop', provider:'ylk', model:'gpt-6.1-sol'}})+'\\n');",
+        },
+      );
+      try {
+        const result = await tools[0].execute(
+          "call-pool-report-model",
+          { agent: "scout", task: "审查", model: "gpt-6.1-sol" },
+          new AbortController().signal,
+          undefined,
+          { cwd: root, hasUI: false },
+        );
+        expect(result.details.results[0].model).toBe("ylk/gpt-6.1-sol");
       } finally {
         await rm(root, { recursive: true, force: true });
       }
@@ -1024,6 +1100,90 @@ describe("Pi built-in subagent extension", () => {
         expect(result.content[0].text).toBe("recovered on attempt 2");
         expect(result.isError).toBeUndefined();
         expect(result.details.results[0]).toMatchObject({ retries: 1, exitCode: 0, stopReason: "stop" });
+        expect(await readFile(attemptsPath(cliDir), "utf8")).toBe("2");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("retries common Chinese upstream overload / rate-limit errors", async () => {
+      const root = await mkdtemp(join(tmpdir(), "hpp-pi-subagent-retry-zh-test-"));
+      try {
+        const cliDir = join(root, "node_modules", "@earendil-works", "pi-coding-agent", "dist");
+        await mkdir(cliDir, { recursive: true });
+        await writeCountingCli(
+          cliDir,
+          "{role:'assistant', content:[], stopReason:'error', errorMessage:'当前分组上游负载已饱和，请稍后再试'}",
+          "{role:'assistant', content:[{type:'text', text:'recovered on attempt ' + attempt}], stopReason:'stop'}",
+        );
+        const agentDir = join(root, "agent");
+        await mkdir(agentDir, { recursive: true });
+        const factory = createHppSubagentExtension({ packageRoot: root, agentDir, retryDelaysMs: [20, 30] });
+        const tools: Array<Record<string, any>> = [];
+        factory({ registerTool: (tool: Record<string, any>) => tools.push(tool) });
+
+        const result = await tools[0].execute(
+          "call-retry-zh",
+          { agent: "reviewer", task: "审查" },
+          new AbortController().signal,
+          () => undefined,
+          { cwd: root, hasUI: false },
+        );
+
+        expect(result.content[0].text).toBe("recovered on attempt 2");
+        expect(result.details.results[0]).toMatchObject({ retries: 1, exitCode: 0 });
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("retries provider aborts that arrive as agent_settled aborted", async () => {
+      const root = await mkdtemp(join(tmpdir(), "hpp-pi-subagent-retry-settled-abort-test-"));
+      try {
+        const cliDir = join(root, "node_modules", "@earendil-works", "pi-coding-agent", "dist");
+        await mkdir(cliDir, { recursive: true });
+        await writeFile(join(cliDir, "cli.js"), [
+          "const { createInterface } = require('node:readline');",
+          "const { existsSync, readFileSync, writeFileSync } = require('node:fs');",
+          "const { join } = require('node:path');",
+          "const counter = join(__dirname, 'attempts.txt');",
+          "const attempt = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) + 1 : 1;",
+          "writeFileSync(counter, String(attempt));",
+          "const rl = createInterface({input: process.stdin});",
+          "rl.on('line', (line) => { const command = JSON.parse(line); if (command.type !== 'prompt') return;",
+          "if (attempt === 1) {",
+          "process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[], stopReason:'aborted', errorMessage:'Request aborted'}})+'\\n');",
+          "process.stdout.write(JSON.stringify({type:'agent_end'})+'\\n');",
+          "process.stdout.write(JSON.stringify({type:'agent_settled', aborted:true})+'\\n');",
+          "} else {",
+          "process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text:'recovered after settled abort'}], stopReason:'stop', model:'test/child'}})+'\\n');",
+          "process.stdout.write(JSON.stringify({type:'agent_end'})+'\\n');",
+          "process.stdout.write(JSON.stringify({type:'agent_settled', aborted:false})+'\\n');",
+          "} });",
+        ].join("\n"), "utf8");
+        const agentDir = join(root, "agent");
+        await mkdir(agentDir, { recursive: true });
+        const factory = createHppSubagentExtension({
+          packageRoot: root,
+          agentDir,
+          retryDelaysMs: [20],
+          requestUI: () => ({ cancelled: true }),
+        });
+        const tools: Array<Record<string, any>> = [];
+        factory({ registerTool: (tool: Record<string, any>) => tools.push(tool) });
+
+        const result = await tools[0].execute(
+          "call-retry-settled-abort",
+          { agent: "reviewer", task: "审查" },
+          new AbortController().signal,
+          () => undefined,
+          { cwd: root, hasUI: true },
+        );
+
+        // 上一次 message_end 的 socket hang up 不能被覆盖成「已中断」，
+        // 否则外层重试不会触发，用户只能看到一个没有原因的中断。
+        expect(result.content[0].text).toContain("recovered after settled abort");
+        expect(result.details.results[0]).toMatchObject({ retries: 1, exitCode: 0 });
         expect(await readFile(attemptsPath(cliDir), "utf8")).toBe("2");
       } finally {
         await rm(root, { recursive: true, force: true });

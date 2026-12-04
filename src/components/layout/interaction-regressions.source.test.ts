@@ -194,6 +194,16 @@ describe("chat interaction regression constraints", () => {
     expect(chatPanelStyles).toContain("--chat-previous-message-rail-height");
   });
 
+  it("does not reserve the previous-message rail when the button is absent", () => {
+    // 没有「返回上一条发言」按钮时收起该轨道高度，处理过程按钮自动上移，
+    // 不在发言记录按钮与思考/操作按钮之间留出一整行空白。
+    expect(chatPanelSource).toContain(
+      'data-previous-message-visible={previousUserTarget ? "true" : "false"}',
+    );
+    expect(chatPanelStyles).toContain('.chat-messages[data-previous-message-visible="false"]');
+    expect(chatPanelStyles).toContain("--chat-previous-message-rail-height: 0px;");
+  });
+
   it("excludes UI responses (questionnaire submissions) from speech history and the previous-speech button", () => {
     // 发言记录与「返回上一条发言」按钮只统计用户真实发言，问卷/UI 应答不参与。
     expect(chatStoreSource).toContain("export const isUserSpeechMessage");
@@ -522,6 +532,24 @@ describe("chat interaction regression constraints", () => {
     expect(chatPanelSource).toContain("getPendingInteraction: getPendingUIResponse");
     expect(chatPanelSource).toContain("clearPendingInteraction: clearPendingUIResponse");
     expect(pendingUIResponseSource).toContain("retainPendingUIResponses(next, openSessionIds)");
+  });
+
+  it("closes only the confirmation entry without ending the running turn", () => {
+    const confirmBlock = pendingUIResponseSource.slice(
+      pendingUIResponseSource.indexOf("const handleConfirmUIResponse"),
+      pendingUIResponseSource.indexOf("const handlePermissionChoiceUIResponse"),
+    );
+    // 权限/项目审批发生在工具执行过程中；确认后整个助手过程仍在继续。
+    // 如果这里调用 finishPendingQuestionTurn，并行中的 foreground 子任务会
+    // 被 normalizeAssistantProcessTerminalState 一起标成完成/中断。
+    expect(confirmBlock).toContain("finishPendingQuestionEntry(targetSessionId, pendingResponse);");
+    expect(confirmBlock).not.toContain("finishPendingQuestionTurn(");
+  });
+
+  it("shows a subagent failure reason in the summary card instead of hiding it in a tooltip", () => {
+    expect(processBlockSource).toContain("expanded.stopDetail?.trim() || expanded.message?.trim()");
+    expect(processBlockSource).toContain("chat-subagent-failure");
+    expect(chatPanelStyles).toContain(".chat-subagent-failure");
   });
 
   it("uses the desktop lifecycle settlement for remote interaction responses", () => {

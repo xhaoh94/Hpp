@@ -7,8 +7,11 @@ import {
 } from "../../../shared/model-context-catalog";
 import {
   createHppContextWindowIndex,
+  createModelMaxOutputIndex,
+  getModelIdCandidates,
   loadHppContextWindowIndex,
   resolveHppContextWindow,
+  resolveModelMaxOutput,
 } from "./model-context-window.mjs";
 
 /**
@@ -97,6 +100,33 @@ describe("worker 侧的窗口解析与主进程保持一致", () => {
   });
 });
 
+describe("pi 内置模型目录的输出上限", () => {
+  it("同一模型跨 provider 取最大 maxTokens", () => {
+    const index = createModelMaxOutputIndex([
+      { id: "deepseek-v4.1-flash", maxTokens: 131072 },
+      { id: "deepseek-v4.1-flash", maxTokens: 384000 },
+      { id: "gpt-6.2-astra", maxTokens: 128000 },
+      { id: "missing-output" },
+    ]);
+    expect(resolveModelMaxOutput(index, "deepseek-v4.1-flash")).toBe(384000);
+    expect(resolveModelMaxOutput(index, "gpt-6.2-astra")).toBe(128000);
+    expect(resolveModelMaxOutput(index, "missing-output")).toBe(0);
+  });
+
+  it("支持 `vendor/` 前缀和 `:free` 等发布后缀", () => {
+    expect(getModelIdCandidates("deepseek/deepseek-v4.1-flash")).toContain("deepseek-v4.1-flash");
+    const index = createModelMaxOutputIndex([{ id: "glm-5.1", maxTokens: 65536 }]);
+    expect(resolveModelMaxOutput(index, "zhipu/glm-5.1")).toBe(65536);
+    expect(resolveModelMaxOutput(index, "glm-5.1:free")).toBe(65536);
+  });
+
+  it("目录未收录时返回 0，不伪造 16K", () => {
+    const index = createModelMaxOutputIndex([{ id: "known", maxTokens: 65536 }]);
+    expect(resolveModelMaxOutput(index, "private-model-v1")).toBe(0);
+    expect(resolveModelMaxOutput(null, "known")).toBe(0);
+  });
+});
+
 describe("pi 内部压缩分母的接线", () => {
   const workerSource = readFileSync(
     join(process.cwd(), "electron", "plugin-backends", "pi", "worker.mjs"),
@@ -151,5 +181,17 @@ describe("pi 内部压缩分母的接线", () => {
     // 少了这一步，Hpp 的阈值判定会退回插件上报的窗口，与界面显示的分母脱节。
     expect(block).toContain("resolveModelContextWindowFor");
     expect(block).toContain("setSessionContextWindow");
+  });
+
+  it("自定义渠道的 maxTokens 取自内置目录，不再写死 16K 兜底", () => {
+    expect(workerSource).not.toContain("CATALOGUE_DEFAULT_MAX_TOKENS");
+    // 内置目录索引要真正收集 maxTokens（而不只是上下文窗口）。
+    expect(workerSource).toContain("createModelMaxOutputIndex(models)");
+    const buildBlock = workerSource.slice(
+      workerSource.indexOf("const buildCatalogueWindowModels"),
+      workerSource.indexOf("const applyCatalogueContextWindows"),
+    );
+    expect(buildBlock).toContain("resolveCatalogueMaxTokens");
+    expect(buildBlock).toContain("maxTokens > 0 ? { maxTokens } : {}");
   });
 });

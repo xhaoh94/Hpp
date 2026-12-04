@@ -3,7 +3,6 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
-import { promisify } from "util";
 
 import { buildGitPatchForHunks, parseGitPatch } from "../../shared/git-hunks";
 import type {
@@ -34,9 +33,10 @@ import type {
   GitWorktreeListResult,
 } from "../../shared/git-types";
 
-const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 30_000;
-const GIT_CLONE_TIMEOUT_MS = 10 * 60_000;
+// 慢网络下百兆仓库可能要几十分钟；低速检测会在连接真正卡死时提前失败，
+// 这里的超时只防 git 因其他原因挂死，别设得太短让用户永远克隆不成功。
+const GIT_CLONE_TIMEOUT_MS = 60 * 60_000;
 const BLAME_LINE_LIMIT = 20_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 
@@ -56,39 +56,71 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function runGitResult(cwd: string, args: string[], options: GitRunOptions = {}): Promise<GitResult> {
-  const timeout = options.timeoutMs ?? GIT_TIMEOUT_MS;
-  try {
-    const result = await execFileAsync("git", args, {
-      cwd,
-      timeout,
-      maxBuffer: GIT_MAX_BUFFER,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", ...options.env },
-    });
-    return { stdout: String(result.stdout || ""), stderr: String(result.stderr || ""), code: 0 };
-  } catch (error) {
-    const failure = error as {
-      stdout?: string | Buffer;
-      stderr?: string | Buffer;
-      code?: number | string;
-      killed?: boolean;
-      signal?: string;
-    };
-    if (typeof failure.code === "number") {
-      return {
-        stdout: String(failure.stdout || ""),
-        stderr: String(failure.stderr || ""),
-        code: failure.code,
-      };
-    }
-    if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-      return { stdout: "", stderr: `git 输出过大（超过 ${Math.round(GIT_MAX_BUFFER / 1024 / 1024)}MB）`, code: -1 };
-    }
-    if (failure.killed || failure.signal) {
-      return { stdout: "", stderr: `git 命令超时（${Math.round(timeout / 1000)} 秒）`, code: -1 };
-    }
-    throw error;
+/**
+ * Node 的超时只会结束直接子进程：git clone 退出后，它拉起的 git-remote-https /
+ * index-pack 仍会继续下载，占着目标目录，清理时连文件都删不掉。
+ * Windows 用 taskkill /T 结束整棵树，其他平台用 SIGKILL。
+ */
+function killGitTree(child: ReturnType<typeof execFile>) {
+  if (!child.pid) return;
+  if (process.platform === "win32") {
+    // 打包后的 Electron 不一定能靠 PATH 找到 taskkill，用系统目录的绝对路径。
+    const taskkill = process.env.SystemRoot ? join(process.env.SystemRoot, "System32", "taskkill.exe") : "taskkill";
+    // taskkill 失败时至少结束直接子进程，别让 Promise 永远挂着。
+    execFile(taskkill, ["/pid", String(child.pid), "/T", "/F"], () => child.kill());
+    return;
   }
+  child.kill("SIGKILL");
+}
+
+function runGitResult(cwd: string, args: string[], options: GitRunOptions = {}): Promise<GitResult> {
+  const timeout = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  return new Promise((resolve, reject) => {
+    let timedOut = false;
+    const child = execFile(
+      "git",
+      args,
+      {
+        cwd,
+        maxBuffer: GIT_MAX_BUFFER,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", ...options.env },
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolve({ stdout: String(stdout || ""), stderr: String(stderr || ""), code: 0 });
+          return;
+        }
+        const failure = error as {
+          code?: number | string;
+          killed?: boolean;
+          signal?: string;
+        };
+        // 自己杀的树可能拿到退出码 1，先报超时，否则会被当成普通 git 失败。
+        if (timedOut) {
+          resolve({ stdout: "", stderr: `git 命令超时（${Math.round(timeout / 1000)} 秒）`, code: -1 });
+          return;
+        }
+        if (typeof failure.code === "number") {
+          resolve({ stdout: String(stdout || ""), stderr: String(stderr || ""), code: failure.code });
+          return;
+        }
+        if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+          resolve({ stdout: "", stderr: `git 输出过大（超过 ${Math.round(GIT_MAX_BUFFER / 1024 / 1024)}MB）`, code: -1 });
+          return;
+        }
+        if (failure.killed || failure.signal) {
+          resolve({ stdout: "", stderr: `git 命令超时（${Math.round(timeout / 1000)} 秒）`, code: -1 });
+          return;
+        }
+        reject(error);
+      },
+    );
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGitTree(child);
+    }, timeout);
+    child.on("close", () => clearTimeout(timer));
+  });
 }
 
 async function runGit(cwd: string, args: string[]) {
@@ -183,6 +215,28 @@ export function repoNameFromCloneUrl(url: string): string {
   return safe || "repo";
 }
 
+/**
+ * clone 失败后 git 不保证清理目标目录：超时被 kill 时它来不及收尾，checkout 失败时
+ * 它还会特意保留已下载的仓库。留着残骸会让用户重试时撞上「目标目录已存在且非空」，
+ * 只能手动删目录。这里把本次 clone 写进去的东西撤掉，返回清理失败的说明（成功为空串）。
+ */
+export function cleanupFailedClone(destination: string, preexisting: boolean): string {
+  try {
+    if (preexisting) {
+      // 目录不是 clone 建的，别整个删掉，只清空它写进去的内容。
+      for (const entry of readdirSync(destination)) {
+        rmSync(join(destination, entry), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    } else {
+      // Windows 上 git 子进程退出后句柄可能短暂未释放，rmSync 会按 retryDelay 重试。
+      rmSync(destination, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    return "";
+  } catch (error) {
+    return errorMessage(error);
+  }
+}
+
 /** 只接受 URL 形式或已存在的本地目录，避免把任意参数塞给 git clone。 */
 const isCloneSource = (url: string) => {
   if (!url || url.startsWith("-")) return false;
@@ -196,6 +250,9 @@ const REPO_ROOT_TTL_MS = 10_000;
 const repoRootCache = new Map<string, { root: string; at: number }>();
 
 export class GitService {
+  /** 正在克隆的目标目录；同一目录重复点击时直接拦住，避免两个 git 进程抢同一个目录。 */
+  private readonly cloning = new Set<string>();
+
   async repoRoot(target: string): Promise<string> {
     const path = resolve(target);
     if (!existsSync(path)) throw new Error(`目录不存在：${path}`);
@@ -235,6 +292,18 @@ export class GitService {
   }
 
   async clone(url: unknown, parentDir: unknown, name: unknown): Promise<GitCloneResult> {
+    let destination = "";
+    let cloningKey = "";
+    // 只有真正开跑 clone 之后才允许清理，避免校验阶段抛错时误删用户已有目录。
+    let cleanup: (() => string) | null = null;
+    const failure = (message: string) => {
+      const note = cleanup?.() ?? "";
+      cleanup = null;
+      return {
+        success: false,
+        error: `${message}${note ? `\n克隆留下的残留目录未能自动清理（${note}），请手动删除 ${destination} 后重试。` : ""}`,
+      };
+    };
     try {
       const source = typeof url === "string" ? url.trim() : "";
       if (!isCloneSource(source)) throw new Error("Git 地址无效：支持 https:// / ssh:// / git@host:repo，或已存在的本地仓库目录。");
@@ -242,21 +311,32 @@ export class GitService {
       const requested = typeof name === "string" && name.trim() ? name.trim() : "";
       const folder = (requested || repoNameFromCloneUrl(source)).replace(/[\\/:*?"<>|]+/g, "-");
       if (!folder || folder === "." || folder === "..") throw new Error("目录名无效。");
-      const destination = join(base, folder);
-      if (existsSync(destination) && readdirSync(destination).length > 0) {
-        throw new Error(`目标目录已存在且非空：${destination}`);
+      destination = join(base, folder);
+      const preexisting = existsSync(destination);
+      if (preexisting && readdirSync(destination).length > 0) {
+        throw new Error(`目标目录已存在且非空：${destination}。如果是上次克隆失败留下的残留目录，请删除它后重试。`);
       }
+      cloningKey = destination.toLowerCase();
+      if (this.cloning.has(cloningKey)) throw new Error(`该目录正在克隆中，请等待当前克隆完成：${destination}`);
+      this.cloning.add(cloningKey);
       mkdirSync(base, { recursive: true });
+      cleanup = () => cleanupFailedClone(destination, preexisting);
 
       const result = await runGitResult(base, ["clone", "--progress", "--", source, destination], {
         timeoutMs: GIT_CLONE_TIMEOUT_MS,
+        // 慢但持续的下载别误杀；连接真正卡死时两分钟就失败，不必等满超时。
+        env: { GIT_HTTP_LOW_SPEED_LIMIT: "1000", GIT_HTTP_LOW_SPEED_TIME: "120" },
       });
       if (result.code !== 0) {
-        return { success: false, error: `克隆失败：${result.stderr.trim().split(/\r?\n/).slice(-6).join("\n")}` };
+        const detail = result.stderr.trim().split(/\r?\n/).slice(-6).join("\n") || `git clone 退出码 ${result.code}`;
+        return failure(`克隆失败：${detail}`);
       }
+      cleanup = null;
       return { success: true, path: destination, output: result.stderr.trim() };
     } catch (error) {
-      return { success: false, error: errorMessage(error) };
+      return failure(errorMessage(error));
+    } finally {
+      if (cloningKey) this.cloning.delete(cloningKey);
     }
   }
 

@@ -861,6 +861,12 @@
   scrollbar-color: transparent transparent;
 }
 
+.chat-messages[data-previous-message-visible="false"] {
+  /* 没有「返回上一条发言」按钮时不再为它空出一整行，使处理过程按钮
+     自动上移、紧接在发言记录按钮下方，左侧轨道中间不会留空。 */
+  --chat-previous-message-rail-height: 0px;
+}
+
 .chat-messages:hover {
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
@@ -2071,7 +2077,8 @@
   border-color: var(--accent-color);
 }
 
-.chat-process-sticky-thinking {
+.chat-process-sticky-thinking,
+.chat-process-sticky-operation {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -2089,7 +2096,8 @@
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.chat-process-sticky-thinking-list {
+.chat-process-sticky-thinking-list,
+.chat-process-sticky-operation-list {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -2118,7 +2126,8 @@
   pointer-events: none;
 }
 
-.chat-process-sticky-thinking:hover {
+.chat-process-sticky-thinking:hover,
+.chat-process-sticky-operation:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
@@ -3118,6 +3127,15 @@
   overflow-wrap: anywhere;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
+}
+
+/* 失败/中断原因直接显示在摘要卡里，不用再悬停状态徽标找原因。 */
+.chat-subagent-failure {
+  margin: 0;
+  color: var(--danger-color);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .chat-subagent-detail-toggle {

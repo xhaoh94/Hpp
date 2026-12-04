@@ -44,7 +44,10 @@
   z-index: 41;
   display: flex;
   flex-direction: column;
-  width: min(440px, calc(100vw - 40px));
+  /* 首帧兜底：打开后组件会按页签实际宽度写内联宽度，
+     至少保证 3 个页签能并排，不再出现「2 + 1」。 */
+  width: min(560px, calc(100vw - 40px));
+  max-width: calc(100vw - 40px);
   /* 动态高度：各内容块固定单行后不再抖动，面板按内容自然收放，不留空白。 */
   max-height: min(460px, 70vh);
   border: 1px solid var(--border-color);
@@ -99,12 +102,13 @@
   flex-direction: column;
 }
 
-/* 页签自动换行：所有子任务一屏可见，不横向滚动（滚动条时隐时现会引起抖动）。 */
+/* 每行最多 3 个页签，第 4 个起自动换行；三列网格按内容取宽，不横向滚动
+   （滚动条时隐时现会引起抖动）。 */
 .subagent-monitor-list {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, max-content));
+  justify-content: start;
   flex: 0 0 auto;
-  flex-direction: row;
-  flex-wrap: wrap;
   gap: 6px;
   margin: 0;
   padding: 8px 10px;
@@ -113,7 +117,7 @@
 }
 
 .subagent-monitor-list > li {
-  flex: 0 0 auto;
+  min-width: 0;
 }
 
 /* 单行横向：圆点 · 任务名 · 运行时间。token 统计只放详情区，列表不重复。 */
@@ -393,6 +397,7 @@
 @media (max-width: 640px) {
   .subagent-monitor-panel {
     width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
   }
 }
 

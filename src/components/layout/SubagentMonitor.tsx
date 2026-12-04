@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Activity, X } from "lucide-react";
 import { formatProcessDuration } from "@shared/process-view";
 import { useChatStore, type ChatMessage } from "@/stores/chat-store";
@@ -6,6 +6,7 @@ import { SUBAGENT_MONITOR_OPEN_EVENT } from "@/lib/app-events";
 import {
   collectRunningSubagents,
   collectSubagents,
+  computeSubagentMonitorWidth,
   formatIdleAgo,
   formatSubagentCost,
   formatSubagentTokenCount,
@@ -61,7 +62,38 @@ export function SubagentMonitorView({
   const outputRef = useRef<HTMLDivElement | null>(null);
   const pillRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
   const [outputExpanded, setOutputExpanded] = useState(false);
+  const [panelWidth, setPanelWidth] = useState<number | null>(null);
+
+  // 面板宽度跟着页签走：每行最多 3 个，宽度按最宽的页签预留，
+  // 第 4 个页签起由网格换行。上限取聊天区可用宽度，防止被 .chat-panel 裁掉。
+  useLayoutEffect(() => {
+    if (!open) return;
+    const list = listRef.current;
+    if (!list) return;
+
+    const updateWidth = () => {
+      const tabs = Array.from(list.children) as HTMLElement[];
+      if (tabs.length === 0) return;
+      const host = panelRef.current?.closest(".chat-panel");
+      const available = (host?.clientWidth || window.innerWidth) - 32;
+      if (available <= 0) return;
+      const width = computeSubagentMonitorWidth(
+        tabs.map((tab) => tab.getBoundingClientRect().width),
+        available,
+      );
+      setPanelWidth((previous) => (previous === width ? previous : width));
+    };
+
+    updateWidth();
+    // 字体加载、聊天区拖宽、页签增删都会改变所需宽度。
+    const observer = new ResizeObserver(updateWidth);
+    for (const tab of Array.from(list.children)) observer.observe(tab);
+    const host = panelRef.current?.closest(".chat-panel");
+    if (host) observer.observe(host);
+    return () => observer.disconnect();
+  }, [open, subagents]);
 
   // activity 固定一行，显示最后一行非空文字（实时进展总在末尾，且行高恒定不抖）。
   const activityLines = (selected?.message || "").split(/\r?\n/).filter((line) => line.trim());
@@ -118,7 +150,13 @@ export function SubagentMonitorView({
       </button>
 
       {open && (
-        <div ref={panelRef} className="subagent-monitor-panel" role="dialog" aria-label="Subagent 运行状态">
+        <div
+          ref={panelRef}
+          className="subagent-monitor-panel"
+          role="dialog"
+          aria-label="Subagent 运行状态"
+          style={panelWidth ? { width: panelWidth } : undefined}
+        >
           <div className="subagent-monitor-header">
             <span className="subagent-monitor-title">
               <Activity size={14} /> Subagent 监视
@@ -139,7 +177,7 @@ export function SubagentMonitorView({
           )}
 
           <div className="subagent-monitor-body">
-            <ul className="subagent-monitor-list">
+            <ul className="subagent-monitor-list" ref={listRef}>
               {subagents.map((subagent) => {
                 const itemStalled = isSubagentStalled(subagent, now);
                 return (

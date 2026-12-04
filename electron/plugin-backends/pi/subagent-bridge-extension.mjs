@@ -1,7 +1,12 @@
-import { isSubagentPathWithinProject, isSafeSubagentShellCommand } from "./subagent-policy.mjs";
+import { isSubagentPathWithinProject } from "./subagent-policy.mjs";
 
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
-const HIGH_RISK_COMMAND_PATTERN = /(?:\b(?:rm|mv|cp|del|erase|format)\b|\bsudo\b|\b(?:chmod|chown)\b|\bgit\s+(?:commit|checkout|restore|reset|revert|merge|rebase|cherry-pick|stash|tag|push|clean)\b|\b(?:curl|wget|ssh|scp|rsync|docker|kubectl|terraform|make)\b|\b(?:python|python3|node|deno|bun|ruby|perl|php|powershell|pwsh|cmd)\b|\b(?:npm|pnpm|yarn|pip|cargo)\s+(?:install|add|publish)|invoke-webrequest|start-process|\bshutdown\b|\breboot\b|\btaskkill\b|[<>`]|&&|\|)/i;
+// 与主 Agent 的 auto 模式保持一致：项目内的 edit/write 不逐文件确认。
+// 子 Agent 是主 Agent 派生的，主 Agent 自己都能在 auto 下直接写；
+// 如果再给每个编辑弹一次确认，多个 worker 并行时会堆出无法同时展示的
+// 权限请求，后到的请求会覆盖先到的，先到的子进程就永远等不到回应。
+const MUTATING_TOOLS = new Set(["edit", "write"]);
+const HIGH_RISK_COMMAND_PATTERN = /(?:\brm\s+(?:-[^\s]*r|--recursive)|\bsudo\b|\b(?:chmod|chown)\b|\bgit\s+(?:push|clean|reset\s+--hard)|\b(?:curl|wget|ssh|scp|rsync)\b|\b(?:npm|pnpm|yarn|pip|cargo)\s+(?:install|add|publish)|invoke-webrequest|start-process|\bshutdown\b|\breboot\b|\btaskkill\b)/i;
 
 const isRecord = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 const normalizeToolName = (value) => String(value || "").trim().toLowerCase().replace(/-/g, "_");
@@ -36,12 +41,15 @@ const shouldRequestPermission = (event) => {
   const outsideProject = getToolPaths(event).some(isOutsideProject);
   if (mode === "ask") return outsideProject || !READ_ONLY_TOOLS.has(toolName);
   if (outsideProject) return true;
-  if (READ_ONLY_TOOLS.has(toolName)) return false;
+  if (READ_ONLY_TOOLS.has(toolName) || MUTATING_TOOLS.has(toolName)) return false;
   if (toolName === "bash") {
     const command = String(getToolInput(event).command || "");
-    return !isSafeSubagentShellCommand(command) || HIGH_RISK_COMMAND_PATTERN.test(command);
+    // 与主 Agent 的 auto 模式同一口径：只有真正高风险命令才确认。
+    // 以前除 pwd/whoami 外所有命令都会弹确认，多个 worker 并行跑测试时
+    // 会堆出一长串无法同时展示的权限请求。
+    return !command.trim() || HIGH_RISK_COMMAND_PATTERN.test(command);
   }
-  // edit/write 以及未知扩展工具都要求确认；auto 不是信任任意工具的白名单。
+  // 未知扩展工具仍要求确认：auto 不是信任任意工具的白名单。
   return true;
 };
 

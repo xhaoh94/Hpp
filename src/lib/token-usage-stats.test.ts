@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatTokenCacheRate,
+  formatTokenUsageModelLabel,
   getTokenCacheRate,
   summarizeTokenUsage,
   UNKNOWN_TOKEN_MODEL,
@@ -73,9 +74,22 @@ describe("token usage stats", () => {
       cachedInput: 480,
       messageCount: 3,
       // 合并后渠道要保留下来，按首次出现顺序拼接。
-      detail: "channel-a · channel-b",
+      providers: ["channel-a", "channel-b"],
+      labels: [],
     });
     expect(summary.byModel[1]).toMatchObject({ name: "model-y", input: 300 });
+  });
+
+  it("单行展示渠道名/模型名", () => {
+    expect(formatTokenUsageModelLabel({ name: "model-x", providers: ["channel-a"] }))
+      .toBe("channel-a/model-x");
+    expect(formatTokenUsageModelLabel({ name: "model-x", providers: ["channel-a", "channel-b"] }))
+      .toBe("channel-a · channel-b/model-x");
+    expect(formatTokenUsageModelLabel({ name: "Claude Sonnet", providers: [] }))
+      .toBe("Claude Sonnet");
+    // 渠道为空串时不拼出开头的斜杠。
+    expect(formatTokenUsageModelLabel({ name: "model-x", providers: [" "] }))
+      .toBe("model-x");
   });
 
   it("falls back to the model label for legacy messages without provider or model id", () => {
@@ -90,7 +104,8 @@ describe("token usage stats", () => {
     expect(summary.byModel).toEqual([
       expect.objectContaining({
         name: "Claude Sonnet",
-        detail: undefined,
+        providers: [],
+        labels: [],
         inferred: true,
         input: 200,
       }),
@@ -148,7 +163,7 @@ describe("token usage stats", () => {
 
     // 子 Agent 换了模型就该出现一行自己的记录，而不是凭空消失。
     expect(summary.byModel.map((group) => group.name)).toEqual(["main-model", "cheap"]);
-    expect(summary.byModel[1]).toMatchObject({ input: 300, output: 30, cachedInput: 150, detail: "other" });
+    expect(summary.byModel[1]).toMatchObject({ input: 300, output: 30, cachedInput: 150, providers: ["other"] });
     expect(summary.totals.total).toBe(1100 + 330);
     expect(summary.subagentTotals.total).toBe(330);
     expect(summary.subagentCount).toBe(1);

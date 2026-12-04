@@ -21,7 +21,7 @@ describe("token usage modal", () => {
     expect(modalSource).toContain("累计 ");
   });
 
-  it("lists one table by model id with the channel next to it", () => {
+  it("lists one table by model id with the channel on the same line", () => {
     // 只剩一张表，不再渲染分区标题。
     expect(modalSource).not.toContain("按模型 ID");
     expect(modalSource).not.toContain("token-usage-section-head");
@@ -29,8 +29,13 @@ describe("token usage modal", () => {
     // 汇总逻辑抽到 hook 里，弹窗和输入框下方的状态条共用
     expect(historyHookSource).toContain("summarizeTokenUsage");
     expect(modalSource).toContain("byModel");
-    // 模型名下面要标出渠道。
-    expect(modalSource).toContain("group.detail");
+    // 渠道名和模型名合并成单行的「渠道名/模型名」，不再占两行。
+    expect(modalSource).toContain("formatTokenUsageModelLabel");
+    expect(modalSource).toContain("group.providers");
+    expect(modalSource).toContain("token-usage-provider");
+    expect(modalSource).not.toContain("token-usage-detail");
+    expect(modalStyles).not.toContain(".token-usage-detail");
+    expect(modalStyles).toContain(".token-usage-provider");
   });
 
   it("anchors the panel next to the header button and closes predictably", () => {

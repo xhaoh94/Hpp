@@ -55,7 +55,7 @@ const MODEL_FAMILIES = [
 
 const normalizeText = (value) => (typeof value === "string" ? value.trim().toLowerCase() : "");
 
-const getModelIdCandidates = (rawId) => {
+export const getModelIdCandidates = (rawId) => {
   const base = normalizeText(rawId);
   if (!base) return [];
   const candidates = [base];
@@ -65,6 +65,33 @@ const getModelIdCandidates = (rawId) => {
   if (withoutSuffix && withoutSuffix !== base) candidates.push(withoutSuffix);
   return [...new Set(candidates)];
 };
+
+/**
+ * pi 内置模型目录的输出上限索引：同一 id 跨 provider 取最大 maxTokens。
+ * 输出上限是模型能力，聚合渠道通常只是转发；渠道若更保守，可在 models.json
+ * 里给该模型声明 maxTokens，声明值优先于这里。
+ */
+export function createModelMaxOutputIndex(models) {
+  const index = new Map();
+  for (const model of Array.isArray(models) ? models : []) {
+    if (!model || typeof model !== "object") continue;
+    const modelId = normalizeText(model.id);
+    const maxTokens = Number(model.maxTokens) || 0;
+    if (!modelId || maxTokens <= 0) continue;
+    if (maxTokens > (index.get(modelId) || 0)) index.set(modelId, maxTokens);
+  }
+  return index;
+}
+
+/** 按模型 id 候选写法解析输出上限；未命中返回 0。 */
+export function resolveModelMaxOutput(index, modelId) {
+  if (!index) return 0;
+  for (const candidate of getModelIdCandidates(modelId)) {
+    const hit = index.get(candidate) || 0;
+    if (hit) return hit;
+  }
+  return 0;
+}
 
 /** 条目有效窗口：优先输入上限（Hpp 统计的就是输入 token），其次总窗口。 */
 const getEntryWindow = (entry) => {

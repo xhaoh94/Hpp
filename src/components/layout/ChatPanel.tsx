@@ -2070,7 +2070,12 @@ const ChatMessagesView = memo(function ChatMessagesView({
 
   return (
     <div className={`chat-messages-area ${activeProcessWithTodos ? "has-todo-summary" : ""}`}>
-      <div ref={scrollRef} className="chat-messages" onScroll={onMessagesScroll}>
+      <div
+        ref={scrollRef}
+        className="chat-messages"
+        data-previous-message-visible={previousUserTarget ? "true" : "false"}
+        onScroll={onMessagesScroll}
+      >
         <div ref={setStickyPortalTargetRef} className="chat-process-sticky-layer">
           {previousUserTarget && (
             <div className="chat-sticky-previous-message" data-visible="true">

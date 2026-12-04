@@ -16,8 +16,10 @@ export interface TokenUsageGroup extends TokenUsageTotals {
   key: string;
   /** 模型 ID。 */
   name: string;
-  /** 模型行下方的渠道标注；跨渠道合并时用「 · 」拼接。 */
-  detail?: string;
+  /** 该模型出现过的渠道；同名模型跨渠道合并时保留全部渠道。 */
+  providers: string[];
+  /** 旧消息只有 modelLabel 时的可读名称，用于悬停提示。 */
+  labels: string[];
   messageCount: number;
   /** 名称来自旧消息的 modelLabel 回退，而不是真实记录的模型 ID。 */
   inferred?: boolean;
@@ -96,6 +98,14 @@ export const formatTokenCount = (count: number): string => {
 const compareGroups = (left: TokenUsageGroup, right: TokenUsageGroup) => (
   right.total - left.total || left.name.localeCompare(right.name)
 );
+
+/** 单行展示「渠道名/模型名」；同名模型跨渠道合并时渠道之间用「 · 」分隔。 */
+export const formatTokenUsageModelLabel = (
+  group: Pick<TokenUsageGroup, "name" | "providers">,
+): string => {
+  const providers = group.providers.map((provider) => provider.trim()).filter(Boolean);
+  return providers.length > 0 ? `${providers.join(" · ")}/${group.name}` : group.name;
+};
 
 const getMessageUsage = (message: TokenUsageMessage) => {
   if (message.role !== "assistant" || !message.tokenUsage) return null;
@@ -228,7 +238,8 @@ export function summarizeTokenUsage(
     .map(([key, group]): TokenUsageGroup => ({
       key,
       name: group.name,
-      detail: [...group.providers, ...group.labels].join(" · ") || undefined,
+      providers: [...group.providers],
+      labels: [...group.labels],
       inferred: group.inferred,
       ...toTotals(group.usage),
       messageCount: group.usage.messageCount,
