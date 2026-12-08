@@ -69,7 +69,7 @@ describe("context usage modal", () => {
     // 模型未确定时没有保存作用域：拖动直接禁用，避免“拖了又变回去”。
     expect(modalSource).toContain("const thresholdEditable = !!thresholdModel?.provider && !!thresholdModel?.id;");
     expect(modalSource).toContain("if (!thresholdEditable) return;");
-    expect(modalSource).toContain("上下文上限 · 约 ");
+    expect(modalSource).toContain("压缩触发点 · 约 ");
 
     const panel = readFileSync(resolve(process.cwd(), "src/components/layout/ChatPanel.tsx"), "utf8");
     expect(panel).toContain("{ provider: currentModel.provider, id: currentModel.id }");

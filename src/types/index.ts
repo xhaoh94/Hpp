@@ -380,8 +380,8 @@ export interface ElectronAPI {
   watchPath: (targetPath: string, recursive?: boolean) => Promise<{ success: boolean; error?: string }>;
   unwatchPath: (targetPath: string, recursive?: boolean) => Promise<{ success: boolean; error?: string }>;
   onFileSystemChange: (callback: (change: FileSystemChange) => void) => () => void;
-  showItemInFolder: (targetPath: string) => Promise<{ success: boolean; error?: string }>;
-  revealPath: (targetPath: string) => Promise<{ success: boolean; error?: string }>;
+  showItemInFolder: (targetPath: string) => Promise<{ success: boolean; error?: string; fellBackToParent?: boolean }>;
+  revealPath: (targetPath: string) => Promise<{ success: boolean; error?: string; fellBackToParent?: boolean }>;
   runHtmlPreview: (request: { code: string; language: string }) => Promise<{ success: boolean; path?: string; error?: string }>;
   indexProjectFiles?: (dirPath: string, filters?: FileFilterConfig) => Promise<FileEntry[]>;
   readFile: (filePath: string) => Promise<{ success: boolean; content?: string; binary?: boolean; error?: string }>;

@@ -29,7 +29,9 @@ const openHttp: HttpServer[] = [];
 export async function startFakeNas(options: FakeNasOptions = {}): Promise<FakeNas> {
   const username = options.username || "tester";
   const password = options.password || "secret";
-  const hostKey = utils.generateKeyPairSync("ed25519").private;
+  // ed25519 的 OpenSSH 私钥在部分 Node/Windows 组合下偶发生成失败
+  // （ssh2 解析报 "Malformed OpenSSH private key"），测试用 RSA 更稳。
+  const hostKey = utils.generateKeyPairSync("rsa", { bits: 2048 }).private;
   const files = new Map<string, string>();
 
   const server = new Server({ hostKeys: [hostKey] }, (client) => {

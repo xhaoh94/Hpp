@@ -1200,6 +1200,7 @@ function GitWorkspacePane({ target, onClose, onChanged, repoSwitcher }: Props) {
   const revealTreeEntry = async (absolutePath: string) => {
     const result = await window.electronAPI.showItemInFolder(absolutePath);
     if (!result.success) setError(result.error || "无法打开所在位置。");
+    else if (result.fellBackToParent) showFloatingToastMessage("文件已不存在，已打开所在文件夹");
   };
 
   const openTreeEntry = async (absolutePath: string) => {

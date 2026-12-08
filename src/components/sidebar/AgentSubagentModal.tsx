@@ -576,15 +576,21 @@ export function AgentSubagentModal({
                       <label className="settings-general-row settings-subagent-row">
                         <span className="settings-general-row-main">
                           <strong>后台任务超时（分钟）</strong>
-                          <span>默认 120 分钟；同步任务不设超时</span>
+                          <span>默认 120 分钟；填 0 表示不限时；同步任务不设超时</span>
                         </span>
                         <input
                           type="number"
-                          min={1}
+                          min={0}
                           max={120}
                           value={Math.round(config.backgroundTimeoutMs / 60000)}
                           disabled={!config.enabled || !config.backgroundEnabled}
-                          onChange={(event) => updateConfig({ ...config, backgroundTimeoutMs: Number(event.target.value) * 60000 })}
+                          onChange={(event) => {
+                            const minutes = Number(event.target.value);
+                            updateConfig({
+                              ...config,
+                              backgroundTimeoutMs: Number.isFinite(minutes) && minutes > 0 ? minutes * 60000 : 0,
+                            });
+                          }}
                           aria-label="后台任务超时分钟数"
                         />
                       </label>

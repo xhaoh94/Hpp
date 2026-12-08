@@ -19,6 +19,7 @@ type TestSocket = {
   authenticated: boolean;
   readyState: number;
   bufferedAmount?: number;
+  hydratedSessions?: Set<string>;
   send: ReturnType<typeof vi.fn>;
   terminate?: ReturnType<typeof vi.fn>;
 };
@@ -26,7 +27,7 @@ type TestSocket = {
 type TestServer = {
   applyRendererPublish: (update: RemoteRendererPublish) => void;
   handleRemoteRequest: (
-    socket: { deviceId?: string },
+    socket: { deviceId?: string; hydratedSessions?: Set<string> },
     name: string,
     payload: Record<string, unknown>,
   ) => Promise<unknown>;
@@ -178,7 +179,14 @@ describe("remote renderer snapshot publishing", () => {
   });
 
   it("broadcasts an authoritative session bundle with contiguous revisions", () => {
-    const socket: TestSocket = { authenticated: true, readyState: 1, send: vi.fn() };
+    // 只有已经通过 session.get 订阅过该会话的客户端才需要全量 replace；
+    // 新连接由自己按需拉取，避免连接瞬间被整段历史灌爆。
+    const socket: TestSocket = {
+      authenticated: true,
+      readyState: 1,
+      hydratedSessions: new Set(["session-1"]),
+      send: vi.fn(),
+    };
     server.sockets.add(socket);
     server.revisions.set("session-1", 5);
     const snapshot = createSnapshot();
@@ -213,11 +221,50 @@ describe("remote renderer snapshot publishing", () => {
     expect(server.revisions.get("session-1")).toBe(9);
   });
 
+  it("does not replay full session history to a fresh connection", () => {
+    const socket: TestSocket = {
+      authenticated: true,
+      readyState: 1,
+      hydratedSessions: new Set(),
+      send: vi.fn(),
+    };
+    server.sockets.add(socket);
+
+    server.applyRendererPublish(createSnapshot(["session-1", "session-2"]));
+
+    // 新连接只应收到 catalog，会话内容等它自己 session.get 拉取；
+    // 否则大会话历史会在重连瞬间再次触发 4MB 缓冲踢人，形成重连死循环。
+    expect(decodeSentEvents(socket).map((event) => event.name)).toEqual(["catalog.updated"]);
+  });
+
+  it("subscribes a socket only after it requests the session snapshot", async () => {
+    server.rendererReady = true;
+    const socket = {
+      authenticated: true,
+      deviceId: "device-1",
+      hydratedSessions: new Set<string>(),
+    };
+
+    await server.handleRemoteRequest(socket, "session.get", { sessionId: "session-1" });
+    expect(socket.hydratedSessions.has("session-1")).toBe(true);
+
+    const target: TestSocket = {
+      authenticated: true,
+      readyState: 1,
+      hydratedSessions: socket.hydratedSessions,
+      send: vi.fn(),
+    };
+    server.sockets.add(target);
+    server.applyRendererPublish(createSnapshot());
+
+    expect(decodeSentEvents(target).map((event) => event.name)).toContain("session.messages.replace");
+  });
+
   it("terminates a slow client instead of growing its outbound queue", () => {
     const socket: TestSocket = {
       authenticated: true,
       readyState: 1,
-      bufferedAmount: 5 * 1024 * 1024,
+      bufferedAmount: 17 * 1024 * 1024,
       send: vi.fn(),
       terminate: vi.fn(),
     };
@@ -230,8 +277,32 @@ describe("remote renderer snapshot publishing", () => {
     expect(server.sockets.has(socket)).toBe(false);
   });
 
+  it("keeps a socket that is merely draining a large history page", () => {
+    // 5MB 的单页历史在慢速组网链路上会让 bufferedAmount 短暂停在高位；
+    // 它不能因此被当成慢客户端踢掉，否则会重连后再次拉历史形成循环。
+    const socket: TestSocket = {
+      authenticated: true,
+      readyState: 1,
+      bufferedAmount: 5 * 1024 * 1024,
+      send: vi.fn(),
+      terminate: vi.fn(),
+    };
+
+    server.sockets.add(socket);
+    server.sendToSocket(socket, "{}");
+
+    expect(socket.send).toHaveBeenCalledTimes(1);
+    expect(socket.terminate).not.toHaveBeenCalled();
+    expect(server.sockets.has(socket)).toBe(true);
+  });
+
   it("publishes the authoritative empty catalog and drops deleted session snapshots", () => {
-    const socket: TestSocket = { authenticated: true, readyState: 1, send: vi.fn() };
+    const socket: TestSocket = {
+      authenticated: true,
+      readyState: 1,
+      hydratedSessions: new Set(["session-1"]),
+      send: vi.fn(),
+    };
     server.sockets.add(socket);
     server.applyRendererPublish(createSnapshot());
     socket.send.mockClear();

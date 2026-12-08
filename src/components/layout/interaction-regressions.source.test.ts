@@ -261,7 +261,10 @@ describe("chat interaction regression constraints", () => {
   it("opens explicit local Markdown links according to their real type", () => {
     expect(chatPanelSource).toContain("getLocalMarkdownFilePath");
     expect(chatPanelSource).toContain('target.closest<HTMLAnchorElement>("a.md-link")');
-    expect(chatPanelSource).toContain("window.electronAPI.statPath(resolvedPath)");
+    expect(chatPanelSource).toContain("window.electronAPI.statPath(targetPath)");
+    // 模型常漏掉一层目录（Tauri 的 src-tauri/target），精确路径失败后要
+    // 在项目树里按后缀兜底找，不能直接把「找不到文件」丢给用户。
+    expect(chatPanelSource).toContain("window.electronAPI.findProjectFile(path, projectPath");
     expect(chatPanelSource).toContain("onClick={handleMessageMarkdownLinkClick}");
     expect(chatPanelSource).toContain('preview: result.attachment.kind === "file"');
   });

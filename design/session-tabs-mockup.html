@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hpp 手机端 · 顶部会话页签预览</title>
+<style>
+:root {
+  color-scheme: dark;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --bg: #1e1e1e;
+  --surface: #252526;
+  --surface-raised: #2d2d30;
+  --surface-hover: #2a2d2e;
+  --border: #3c3c3c;
+  --border-strong: #4a4a4a;
+  --text: #d4d4d4;
+  --muted: #969696;
+  --faint: #707070;
+  --accent: #007acc;
+  --accent-strong: #0078d4;
+  --accent-soft: rgba(0, 122, 204, 0.12);
+  --accent-border: rgba(0, 122, 204, 0.35);
+  --success: #10b981;
+  --success-soft: rgba(16, 185, 129, 0.12);
+  --coral: #f44747;
+  --yellow: #f59e0b;
+  --warning-soft: rgba(245, 158, 11, 0.08);
+  --code: #181818;
+  --user-bubble: #232323;
+  --user-bubble-border: #3a3a3a;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f7f7f8;
+  --surface: #ffffff;
+  --surface-raised: #f0f1f3;
+  --surface-hover: #e9ebee;
+  --border: #d8dbe0;
+  --border-strong: #c2c7ce;
+  --text: #24292f;
+  --muted: #5c6470;
+  --faint: #8a929e;
+  --accent: #0969da;
+  --accent-strong: #0969da;
+  --accent-soft: rgba(9, 105, 218, 0.1);
+  --accent-border: rgba(9, 105, 218, 0.32);
+  --success: #10896b;
+  --success-soft: rgba(16, 137, 107, 0.12);
+  --coral: #d1242f;
+  --yellow: #9a6700;
+  --warning-soft: rgba(154, 103, 0, 0.1);
+  --code: #f0f1f3;
+  --user-bubble: #eef0f3;
+  --user-bubble-border: #d8dbe0;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  display: grid;
+  place-items: center;
+  min-height: 100%;
+  margin: 0;
+  padding: 28px;
+  background: #101113;
+  color: #d4d4d4;
+  transition: background 0.15s ease;
+}
+:root[data-theme="light"] body { background: #e7e9ed; color: #24292f; }
+
+/* 预览外壳 */
+.preview-shell { display: flex; flex-direction: column; gap: 12px; align-items: center; }
+.preview-toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 390px; max-width: 100%;
+  font-size: 12px; color: var(--faint);
+}
+.preview-toolbar strong { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.02em; }
+.theme-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 10px;
+  border: 1px solid var(--border-strong); border-radius: 7px;
+  background: var(--surface); color: var(--text);
+  font: inherit; font-size: 11px; cursor: pointer;
+}
+.theme-toggle:active { background: var(--surface-hover); }
+
+/* 手机 */
+.phone {
+  position: relative;
+  display: grid;
+  width: 390px;
+  height: 760px;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 26px;
+  background: var(--bg);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
+}
+:root[data-theme="light"] .phone { box-shadow: 0 24px 70px rgba(31, 41, 55, 0.18); }
+
+.statusbar {
+  display: flex; align-items: flex-end; justify-content: space-between;
+  height: 30px; padding: 0 22px 3px;
+  background: var(--surface);
+  color: var(--text); font-size: 11px; font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.statusbar .status-right { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.statusbar svg { display: block; }
+
+/* ============ 现有顶部栏（64px） ============ */
+.mobile-toolbar {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 28px;
+  align-items: center;
+  min-height: 64px;
+  padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.icon-button {
+  display: grid; width: 44px; height: 44px; place-items: center;
+  padding: 0; border: 0; border-radius: 100px;
+  background: transparent; color: var(--muted);
+}
+.icon-button:active { background: var(--surface-hover); color: var(--text); }
+.toolbar-context { display: grid; min-width: 0; align-content: center; row-gap: 5px; padding: 8px 4px 8px 0; }
+.toolbar-title-row { display: flex; min-width: 0; align-items: center; gap: 6px; }
+.toolbar-title-row strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 13px; font-weight: 680; }
+.toolbar-subtitle { display: flex; min-width: 0; align-items: center; gap: 5px; }
+.toolbar-subtitle small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10px; }
+.toolbar-mini-button { display: grid; width: 20px; height: 20px; flex: 0 0 20px; place-items: center; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--faint); }
+.toolbar-connection { display: inline-flex; width: 28px; height: 28px; align-items: center; justify-content: center; color: var(--success); }
+
+/* ============ 新页签行：比顶部栏更高 ============ */
+.session-tabs {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 72px;                 /* 比 toolbar 的 64px 略高 */
+  padding: 0 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.session-tabs::-webkit-scrollbar { display: none; }
+
+.session-tab {
+  position: relative;
+  display: flex;
+  min-width: 104px;
+  max-width: 166px;
+  height: 44px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  scroll-snap-align: center;
+  transition: background 0.13s ease, border-color 0.13s ease, color 0.13s ease;
+}
+.session-tab:active { background: var(--surface-hover); }
+
+.session-tab.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.session-tab.active::after {
+  content: "";
+  position: absolute;
+  right: 10px;
+  bottom: 0;
+  left: 10px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.tab-dot {
+  width: 8px; height: 8px; flex: 0 0 8px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.tab-dot.running { background: var(--yellow); animation: tab-pulse 1.5s ease-out infinite; }
+.tab-dot.idle { background: var(--success); }
+.tab-dot.error { background: var(--coral); }
+.tab-dot.question { background: var(--yellow); box-shadow: 0 0 0 3px var(--warning-soft); }
+
+@keyframes tab-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.34); }
+  70% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+}
+
+.tab-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.session-tab.active .tab-title { font-weight: 680; }
+
+.tab-unread {
+  width: 5px; height: 5px; flex: 0 0 5px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--accent-strong);
+}
+
+/* ============ 聊天占位 ============ */
+.chat {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 14px 12px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.bubble {
+  max-width: 86%;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.bubble.user {
+  align-self: flex-end;
+  border-color: var(--user-bubble-border);
+  background: var(--user-bubble);
+}
+.bubble.assistant { align-self: flex-start; }
+.bubble .muted { color: var(--muted); font-size: 11px; }
+.bubble code {
+  padding: 1px 4px; border-radius: 3px;
+  background: var(--code);
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 11px;
+}
+.running-row { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11.5px; }
+.running-row .tab-dot { width: 7px; height: 7px; flex-basis: 7px; }
+
+/* 输入区 */
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+.composer-box {
+  display: flex;
+  min-height: 42px;
+  flex: 1 1 auto;
+  align-items: center;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--faint);
+  font-size: 12px;
+}
+.composer-send {
+  display: grid;
+  width: 38px; height: 38px;
+  place-items: center;
+  border: 0; border-radius: 50%;
+  background: #fff; color: #000;
+}
+:root[data-theme="light"] .composer-send { background: var(--accent); color: #fff; }
+
+.preview-note {
+  width: 390px; max-width: 100%;
+  color: var(--faint); font-size: 11px; line-height: 1.6;
+}
+.preview-note b { color: var(--muted); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="preview-shell">
+  <div class="preview-toolbar">
+    <strong>Hpp Mobile · 顶部会话页签</strong>
+    <button type="button" class="theme-toggle" id="themeToggle">
+      <span id="themeLabel">浅色主题</span>
+    </button>
+  </div>
+
+  <div class="phone">
+    <div class="statusbar">
+      <span>9:41</span>
+      <span class="status-right">
+        <svg width="14" height="10" viewBox="0 0 14 10" fill="none"><rect x="0.5" y="6" width="2.5" height="3.5" rx="0.7" fill="currentColor"/><rect x="4.5" y="4" width="2.5" height="5.5" rx="0.7" fill="currentColor"/><rect x="8.5" y="2" width="2.5" height="7.5" rx="0.7" fill="currentColor"/><rect x="12.5" y="0" width="1.5" height="9.5" rx="0.7" fill="currentColor"/></svg>
+        <svg width="18" height="9" viewBox="0 0 18 9" fill="none"><rect x="0.5" y="0.5" width="14" height="8" rx="2" stroke="currentColor"/><rect x="2" y="2" width="10" height="5" rx="1" fill="currentColor"/><rect x="15.5" y="3" width="2" height="3" rx="0.8" fill="currentColor"/></svg>
+      </span>
+    </div>
+
+    <header class="mobile-toolbar">
+      <button class="icon-button" aria-label="打开项目列表">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <div class="toolbar-context">
+        <div class="toolbar-title-row">
+          <strong>修复登录流程</strong>
+          <span class="tab-dot running"></span>
+        </div>
+        <div class="toolbar-subtitle">
+          <small>Hpp · codebuddy</small>
+          <button class="toolbar-mini-button" aria-label="重载会话">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+          <button class="toolbar-mini-button" aria-label="发言记录">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.8-.8L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5Z"/></svg>
+          </button>
+        </div>
+      </div>
+      <span class="toolbar-connection" aria-label="已连接">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor" stroke="none"/></svg>
+      </span>
+    </header>
+
+    <!-- 新页签行：80px，比顶部栏 64px 更高 -->
+    <nav class="session-tabs" aria-label="会话页签">
+      <button class="session-tab active" aria-current="page">
+        <span class="tab-dot running"></span>
+        <span class="tab-title">修复登录流程</span>
+        <span class="tab-unread" aria-label="有未读消息"></span>
+      </button>
+      <button class="session-tab">
+        <span class="tab-dot idle"></span>
+        <span class="tab-title">字体与浅色主题</span>
+      </button>
+      <button class="session-tab">
+        <span class="tab-dot error"></span>
+        <span class="tab-title">组网节点探测</span>
+        <span class="tab-unread" aria-label="有未读消息"></span>
+      </button>
+      <button class="session-tab">
+        <span class="tab-dot question"></span>
+        <span class="tab-title">CodeBuddy 上下文压缩后中断问题排查</span>
+      </button>
+      <button class="session-tab">
+        <span class="tab-dot idle"></span>
+        <span class="tab-title">构建产物路径校验</span>
+      </button>
+    </nav>
+
+    <main class="chat">
+      <div class="bubble user">帮我把登录页的记住我勾选框加上，顺便跑一下构建。</div>
+      <div class="bubble assistant">
+        已经加上 <code>rememberMe</code> 状态并接入了持久化，构建在跑。
+        <div class="running-row" style="margin-top:8px">
+          <span class="tab-dot running"></span>
+          npm run build · 正在编译
+        </div>
+      </div>
+      <div class="bubble assistant">
+        <span class="muted">其他会话在后台继续运行，顶部页签会实时显示状态。</span>
+      </div>
+    </main>
+
+    <div class="composer">
+      <div class="composer-box">输入消息…</div>
+      <button class="composer-send" aria-label="发送">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <p class="preview-note">
+    <b>页签行 72px</b>（现有顶部栏 64px）；页签块 44px，浏览器标签密度，只保留标题 + 状态点 + 未读点。<br>
+    状态：黄点脉冲=运行中，绿点=空闲，红点=出错，橙色=等待回答；右侧蓝点=未读。
+  </p>
+</div>
+
+<script>
+  const root = document.documentElement;
+  const toggle = document.getElementById("themeToggle");
+  const label = document.getElementById("themeLabel");
+  toggle.addEventListener("click", () => {
+    const next = root.dataset.theme === "light" ? "dark" : "light";
+    root.dataset.theme = next;
+    label.textContent = next === "light" ? "深色主题" : "浅色主题";
+  });
+</script>
+</body>
+</html>

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
+import { Eye, EyeOff } from "lucide-react";
 import { useProjectStore } from "@/stores/project-store";
 import { useAppStore } from "@/stores/app-store";
 import { useShallow } from "zustand/react/shallow";
 import { useAgentCatalogStore } from "@/stores/agent-catalog-store";
 import { useDragAutoScroll } from "@/hooks/useDragAutoScroll";
 import { isDefaultWorkspaceProject } from "@/lib/default-workspace";
+import { filterVisibleProjects } from "@/lib/project-visibility";
+import { saveGeneralSettingsPatch } from "@/lib/app-settings";
 import { showFloatingToastMessage } from "@/lib/floating-toast";
 import { GitWorkspaceModal, type GitWorkspaceRepo } from "@/components/git/GitWorkspaceModal";
 import { ProjectCard } from "./ProjectCard";
@@ -28,10 +31,11 @@ export function summarizeCloneError(error: string): string {
 }
 
 export function ProjectView() {
-  const { projects, activeSessionId, projectDataHydrated, addProject, reorderProjects } = useProjectStore(
+  const { projects, activeSessionId, activeProjectId, projectDataHydrated, addProject, reorderProjects } = useProjectStore(
     useShallow((state) => ({
       projects: state.projects,
       activeSessionId: state.activeSessionId,
+      activeProjectId: state.activeProjectId,
       projectDataHydrated: state.projectDataHydrated,
       addProject: state.addProject,
       reorderProjects: state.reorderProjects,
@@ -49,6 +53,11 @@ export function ProjectView() {
     showAddProject: state.showAddProject,
     clearAddProject: state.clearAddProject,
   })));
+  const hideStaleProjects = useAppStore((state) => state.hideStaleProjects);
+  const staleProjectFilterHours = useAppStore((state) => state.staleProjectFilterHours);
+  const setHideStaleProjects = useAppStore((state) => state.setHideStaleProjects);
+  // 过滤判定依赖“现在”，定时重算一次即可让项目在超过阈值后自动隐藏。
+  const [staleFilterNow, setStaleFilterNow] = useState(() => Date.now());
   const [showAdd, setShowAdd] = useState(false);
   const [name, setName] = useState("");
   const [path, setPath] = useState("");
@@ -62,6 +71,50 @@ export function ProjectView() {
   const [repoStates, setRepoStates] = useState<Record<string, RepoState>>({});
   const [gitActiveId, setGitActiveId] = useState<string | null>(null);
   const [gitProbeVersion, setGitProbeVersion] = useState(0);
+
+  // 内置工作区是兜底入口，当前打开/选中的项目也不应被过滤掉，否则侧栏和
+  // 聊天面板会指向一个看不见的项目。
+  const keepProjectIds = useMemo(() => {
+    const ids = new Set<string>();
+    const defaultWorkspace = projects.find(isDefaultWorkspaceProject);
+    if (defaultWorkspace) ids.add(defaultWorkspace.id);
+    if (activeProjectId) ids.add(activeProjectId);
+    if (activeSessionId) {
+      const activeProject = projects.find((project) =>
+        project.sessions.some((session) => session.id === activeSessionId));
+      if (activeProject) ids.add(activeProject.id);
+    }
+    return ids;
+  }, [activeProjectId, activeSessionId, projects]);
+
+  const { visibleProjects, hiddenProjects } = useMemo(
+    () => filterVisibleProjects(projects, {
+      hideStale: hideStaleProjects,
+      hours: staleProjectFilterHours,
+      now: staleFilterNow,
+      keepProjectIds,
+    }),
+    [hideStaleProjects, keepProjectIds, projects, staleFilterNow, staleProjectFilterHours],
+  );
+
+  useEffect(() => {
+    if (!hideStaleProjects) return;
+    const timer = setInterval(() => setStaleFilterNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, [hideStaleProjects]);
+
+  const toggleStaleProjectFilter = () => {
+    const next = !hideStaleProjects;
+    setHideStaleProjects(next);
+    // 开启时立刻按当前时间重算，不必等下一个定时 tick。
+    setStaleFilterNow(Date.now());
+    void saveGeneralSettingsPatch({ hideStaleProjects: next }).catch((error) => {
+      showFloatingToastMessage(
+        `保存项目过滤设置失败：${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    });
+  };
 
   // 只按「项目 id + 路径」重算，会话变化不触发重新探测（一次探测要起 git 子进程）。
   const projectsKey = projects.map((project) => `${project.id}\u0000${project.path}`).join("\u0001");
@@ -197,18 +250,33 @@ export function ProjectView() {
     }
   };
 
-  const defaultWorkspaceProject = projects.find(isDefaultWorkspaceProject);
-  const draggableProjects = projects.filter((project) => !isDefaultWorkspaceProject(project));
+  const defaultWorkspaceProject = visibleProjects.find(isDefaultWorkspaceProject);
+  const draggableProjects = visibleProjects.filter((project) => !isDefaultWorkspaceProject(project));
+  const staleFilterTitle = `${hideStaleProjects ? "关闭" : "开启"}：隐藏超过 ${staleProjectFilterHours} 小时没有会话的项目（仅隐藏，不删除）`;
 
   return (
     <div className="sidebar">
       <div className="sidebar-header">
         <span>项目</span>
-        <button onClick={() => setShowAdd(!showAdd)} className="btn-add">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-            <path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-          </svg>
-        </button>
+        <div className="sidebar-header-actions">
+          <button
+            type="button"
+            onClick={toggleStaleProjectFilter}
+            className={`btn-add sidebar-stale-filter-button ${hideStaleProjects ? "active" : ""}`}
+            aria-pressed={hideStaleProjects}
+            aria-label={staleFilterTitle}
+            title={staleFilterTitle}
+          >
+            {hideStaleProjects
+              ? <EyeOff size={14} strokeWidth={1.8} aria-hidden="true" />
+              : <Eye size={14} strokeWidth={1.8} aria-hidden="true" />}
+          </button>
+          <button onClick={() => setShowAdd(!showAdd)} className="btn-add">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+              <path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {showAdd && createPortal(
@@ -354,7 +422,7 @@ export function ProjectView() {
         }}
         onDrop={stopProjectAutoScroll}
       >
-        {projects.length === 0 && !showAdd && (
+        {visibleProjects.length === 0 && !showAdd && (
           <div className="placeholder-text">暂无项目</div>
         )}
         <div className="project-list">
@@ -441,6 +509,11 @@ export function ProjectView() {
             </div>
           ))}
         </div>
+        {hiddenProjects.length > 0 && (
+          <div className="project-hidden-hint">
+            已隐藏 {hiddenProjects.length} 个超过 {staleProjectFilterHours} 小时没有会话的项目
+          </div>
+        )}
       </div>
 
       {gitActiveId && gitRepos.length > 0 && (

@@ -6,7 +6,9 @@ import {
   Brain,
   ChevronDown,
   ChevronRight,
+  Clock,
   Eraser,
+  EyeOff,
   FileText,
   FolderOpen,
   HardDrive,
@@ -28,8 +30,15 @@ import { AgentConfigModal } from "./AgentConfigModal";
 import { RemoteAccessSettings } from "./RemoteAccessSettings";
 import { EditorIntegrationSettings } from "./EditorIntegrationSettings";
 import { useAgentCatalogStore } from "@/stores/agent-catalog-store";
+import { useAppStore } from "@/stores/app-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useProjectStore } from "@/stores/project-store";
+import {
+  MAX_STALE_PROJECT_HOURS,
+  MIN_STALE_PROJECT_HOURS,
+  normalizeStaleProjectHours,
+} from "@/lib/project-visibility";
+import { saveGeneralSettingsPatch } from "@/lib/app-settings";
 import { AGENT_SETTINGS_UPDATED_EVENT, GENERAL_SETTINGS_UPDATED_EVENT } from "@/lib/app-events";
 import { applyAppTheme, normalizeAppTheme, type AppTheme } from "@/lib/theme";
 import {
@@ -200,6 +209,11 @@ export function SettingsView() {
   const agents = useAgentCatalogStore((state) => state.agents);
   const loadAgents = useAgentCatalogStore((state) => state.loadAgents);
   const projects = useProjectStore((state) => state.projects);
+  const hideStaleProjects = useAppStore((state) => state.hideStaleProjects);
+  const staleProjectFilterHours = useAppStore((state) => state.staleProjectFilterHours);
+  const setHideStaleProjects = useAppStore((state) => state.setHideStaleProjects);
+  const setStaleProjectFilterHours = useAppStore((state) => state.setStaleProjectFilterHours);
+  const [staleHoursDraft, setStaleHoursDraft] = useState(() => String(staleProjectFilterHours));
   const retainedSessionCount = projects.reduce((total, project) => total + project.sessions.length, 0);
   const closedSessionCount = projects.reduce(
     (total, project) => total + project.sessions.filter((session) => session.closed).length,
@@ -209,6 +223,10 @@ export function SettingsView() {
   useEffect(() => {
     void loadAgents();
   }, [loadAgents]);
+
+  useEffect(() => {
+    setStaleHoursDraft(String(staleProjectFilterHours));
+  }, [staleProjectFilterHours]);
 
   // Load saved settings on mount
   useEffect(() => {
@@ -478,6 +496,29 @@ export function SettingsView() {
     window.dispatchEvent(new CustomEvent(GENERAL_SETTINGS_UPDATED_EVENT, {
       detail: { outputDetailLevel: normalized },
     }));
+  };
+
+  const saveVisibilitySettings = (patch: Record<string, unknown>) => {
+    void saveGeneralSettingsPatch(patch).catch((error) => {
+      showFloatingToastMessage(
+        `保存项目过滤设置失败：${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    });
+  };
+
+  const updateHideStaleProjects = (enabled: boolean) => {
+    if (enabled === hideStaleProjects) return;
+    setHideStaleProjects(enabled);
+    saveVisibilitySettings({ hideStaleProjects: enabled });
+  };
+
+  const commitStaleProjectHours = () => {
+    const hours = normalizeStaleProjectHours(staleHoursDraft);
+    setStaleHoursDraft(String(hours));
+    if (hours === staleProjectFilterHours) return;
+    setStaleProjectFilterHours(hours);
+    saveVisibilitySettings({ staleProjectFilterHours: hours });
   };
 
   const updateTempImagePath = (nextPath: string) => {
@@ -1017,12 +1058,51 @@ export function SettingsView() {
                   <span className="settings-general-heading-icon"><SlidersHorizontal size={15} /></span>
                   <div>
                     <h4>其他设置</h4>
-                    <p>编辑器集成、过滤规则与临时图片缓存</p>
+                    <p>编辑器集成、过滤规则、项目过滤与临时图片缓存</p>
                   </div>
                   <ChevronDown className="settings-general-collapse-icon" size={16} />
                 </button>
                 {expandedGeneralSection === "other" && (
                   <div id="general-settings-other" className="settings-general-section-body">
+                    <label className="settings-general-row settings-general-row-with-icon settings-general-toggle">
+                      <span className="settings-general-row-icon"><EyeOff size={16} /></span>
+                      <span className="settings-general-row-main">
+                        <strong>隐藏长期未活动的项目</strong>
+                        <span>项目栏只显示最近有会话活动的项目；仅隐藏，不会删除项目或会话</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={hideStaleProjects}
+                        onChange={(event) => updateHideStaleProjects(event.target.checked)}
+                        aria-label="隐藏长期未活动的项目"
+                      />
+                    </label>
+                    <div className="settings-general-row settings-general-row-with-icon">
+                      <span className="settings-general-row-icon"><Clock size={16} /></span>
+                      <span className="settings-general-row-main">
+                        <strong>无会话隐藏时间</strong>
+                        <span>超过该小时数没有进行会话的项目会被隐藏；开关关闭时不生效</span>
+                      </span>
+                      <div className="settings-stale-hours-control">
+                        <input
+                          type="number"
+                          min={MIN_STALE_PROJECT_HOURS}
+                          max={MAX_STALE_PROJECT_HOURS}
+                          value={staleHoursDraft}
+                          onChange={(event) => setStaleHoursDraft(event.target.value)}
+                          onBlur={commitStaleProjectHours}
+                          onKeyDown={(event) => {
+                            if (event.key !== "Enter") return;
+                            event.preventDefault();
+                            commitStaleProjectHours();
+                            event.currentTarget.blur();
+                          }}
+                          className="filter-custom-input"
+                          aria-label="项目无会话隐藏时间（小时）"
+                        />
+                        <span>小时</span>
+                      </div>
+                    </div>
                     <div className="settings-general-links">
                       <button type="button" className="settings-general-link" onClick={openFilterSettings}>
                         <span className="settings-general-link-icon"><ListFilter size={16} /></span>

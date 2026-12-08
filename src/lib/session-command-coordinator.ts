@@ -1043,6 +1043,9 @@ export async function sendMessage(input: {
         composerDocument: message.composerDocument,
       }, input.sessionId);
       useProjectStore.getState().setAgentStatus(input.sessionId, "running");
+      // 用户在同一会话里连续发消息时不会重新切换会话；这里补记活动时间，
+      // 侧栏的项目过滤才不会把仍在使用的项目误判成“长期没有会话”。
+      useProjectStore.getState().touchSession(input.sessionId);
       if (useChatStore.getState().activeSessionId === input.sessionId) useChatStore.getState().setStreaming(true);
       input.hooks?.onSendStarted?.(input.sessionId);
     });
@@ -1578,11 +1581,19 @@ export async function guideQueuedMessage(sessionId: string, queueItemId: string)
       return { success: true, queueItemId };
     } catch (error) {
       dropPendingGuidance(sessionId, pending);
+      const message = getErrorMessage(error);
       if (sessionIsOpen(sessionId)) {
+        if (message.includes("SESSION_NOT_RUNNING")) {
+          // 插话请求到达时回合刚好收尾（CodeBuddy 在 result 后不再接受
+          // 追加输入）。把队列项放回 queued，让普通派发路径用新回合发送，
+          // 不能把用户刚写的内容删掉或标成失败。
+          useChatStore.getState().clearQueuedMessageError(sessionId, queueItemId);
+          return { success: true, queued: true, deferred: true, queueItemId };
+        }
         if (!isRunning(sessionId)) {
           useChatStore.getState().removeQueuedMessage(sessionId, queueItemId);
         } else {
-          useChatStore.getState().markQueuedMessageFailed(sessionId, queueItemId, getErrorMessage(error));
+          useChatStore.getState().markQueuedMessageFailed(sessionId, queueItemId, message);
         }
       }
       throw error;

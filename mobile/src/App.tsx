@@ -9,6 +9,7 @@ import {
   type CompositionEvent as ReactCompositionEvent,
   type FormEvent as ReactFormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type TouchEvent as ReactTouchEvent,
   type CSSProperties as ReactCSSProperties,
@@ -937,6 +938,51 @@ const isAssistantBodyProcessEntry = (entry: RemoteProcessEntry) => (
   isAssistantNarrationProcessEntry(entry) || entry.title === "正文输出"
 );
 
+/**
+ * 展开的内容区里，这些元素自己处理点击（复制、打开链接/图片、横向滚动代码），
+ * 不能顺带把外层折叠掉。
+ */
+const CONTENT_CLICK_IGNORE_SELECTOR = [
+  "button",
+  "a",
+  "input",
+  "textarea",
+  "select",
+  "label",
+  "summary",
+  "[role='button']",
+  "[contenteditable='true']",
+  "img",
+  "video",
+  "audio",
+  "canvas",
+  ".md-code-block",
+].join(",");
+
+/**
+ * 点击已展开的内容折叠回标题行。
+ *
+ * 只在内容区生效：summary、按钮、代码块、图片、正在选择的文本都不触发；
+ * 嵌套的条目自己处理点击，优先折叠离点击最近的那一层，不连带折叠外层。
+ */
+function useCollapseOnContentClick<T extends HTMLDetailsElement>() {
+  const ref = useRef<T | null>(null);
+  const onClick = useCallback((event: ReactMouseEvent<T>) => {
+    const details = ref.current;
+    if (!details?.open) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest(CONTENT_CLICK_IGNORE_SELECTOR)) return;
+    // 长按选择或拖选结束时也会触发 click，这时不能用它折叠。
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed) return;
+    const nested = target.closest("details");
+    if (nested && nested !== details) return;
+    details.open = false;
+  }, []);
+  return { ref, onClick };
+}
+
 const ProcessEntryRow = memo(function ProcessEntryRow({
   entry,
   receivedMessageDocument,
@@ -948,6 +994,7 @@ const ProcessEntryRow = memo(function ProcessEntryRow({
   operationSummaryExpanded?: boolean;
   onToggleOperationSummary?: (entryId: string) => void;
 }) {
+  const { ref: detailsRef, onClick: handleContentClick } = useCollapseOnContentClick<HTMLDetailsElement>();
   // 「标准」档把命令 / 查看文件 / 修改文件合并成的一条摘要：
   // 标题行常驻，点一下在下面按「已运行 / 已修改 / 已查看」列明细。
   if (entry.toolKind === OPERATION_SUMMARY_TOOL_KIND) {
@@ -1085,7 +1132,7 @@ const ProcessEntryRow = memo(function ProcessEntryRow({
     return <div className={`process-entry process-entry-static ${entry.type}`}><div className="process-entry-summary">{row}</div></div>;
   }
   return (
-    <details className={`process-entry ${entry.type}`}>
+    <details ref={detailsRef} className={`process-entry ${entry.type}`} onClick={handleContentClick}>
       <summary className="process-entry-summary">{row}</summary>
       {entry.command && <pre><code>{entry.command}</code></pre>}
       {entry.detail && (entry.type === "thinking" ? (
@@ -1182,6 +1229,7 @@ function formatSubagentUsage(usage: NonNullable<RemoteProcessEntry["subagents"]>
 }
 
 function SubagentProcessEntry({ entry }: { entry: RemoteProcessEntry }) {
+  const { ref: detailsRef, onClick: handleContentClick } = useCollapseOnContentClick<HTMLDetailsElement>();
   const ticking = typeof entry.startedAt === "number"
     && !entry.completedAt
     && entry.state !== "completed"
@@ -1248,7 +1296,7 @@ function SubagentProcessEntry({ entry }: { entry: RemoteProcessEntry }) {
     );
   }
   return (
-    <details className="process-entry subagent-entry">
+    <details ref={detailsRef} className="process-entry subagent-entry" onClick={handleContentClick}>
       <summary className="process-entry-summary subagent-entry-summary">{summary}</summary>
       {detail && (
         <MarkdownContent className="subagent-entry-detail message-content" text={detail} />
@@ -1444,6 +1492,7 @@ function MessageProcess({
   terminalState: ProcessTerminalViewState;
   outputDetailLevel: OutputDetailLevel;
 }) {
+  const { ref: detailsRef, onClick: handleContentClick } = useCollapseOnContentClick<HTMLDetailsElement>();
   const receivedMessageDocument = hydrateRemoteComposerDocument(
     receivedUserMessage?.composerDocument,
     receivedUserMessage?.images,
@@ -1580,7 +1629,13 @@ function MessageProcess({
   if (!hasPlan && renderedEntries.length === 0 && !process?.changeSummary && !hasNarrativeTimeline) return null;
   return (
     <>
-      <details className="process-block" open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <details
+        ref={detailsRef}
+        className="process-block"
+        open={expanded}
+        onToggle={(event) => setExpanded(event.currentTarget.open)}
+        onClick={handleContentClick}
+      >
         <summary>
           <span className="process-summary-title" title={currentStep?.title || `处理耗时 ${elapsed}`}>
             {currentStep && <span className={`process-summary-dot ${currentStep.status}`} aria-hidden="true" />}

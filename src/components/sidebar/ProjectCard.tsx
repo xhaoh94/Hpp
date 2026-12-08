@@ -15,6 +15,7 @@ import { purgeDeletedSessionData } from "@/hooks/useDataPersistence";
 import { hasNoSessionMessages } from "@/lib/session-lifecycle";
 import { discardSessionsCompletely } from "@/lib/session-discard";
 import { calculateVisibleAgentCount } from "@/lib/agent-shortcuts-layout";
+import { resolveAgentMenuPosition } from "@/lib/agent-menu-position";
 import { collectRunningSubagents } from "@/components/layout/subagentMonitorModel";
 import { isDefaultWorkspaceProject, saveDefaultWorkspacePath } from "@/lib/default-workspace";
 import { shouldCreateSessionDirectly } from "@/lib/new-session-flow";
@@ -185,11 +186,26 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
     const button = agentMoreButtonRef.current;
     if (!button) return;
     const rect = button.getBoundingClientRect();
-    setAgentMenuPosition({
-      left: rect.left,
-      top: rect.bottom + 5,
-    });
+    const menu = agentMenuRef.current;
+    // 首次点击时菜单还没渲染，先按向下摆放；layout effect 拿到真实高度后会再校正。
+    const position = resolveAgentMenuPosition(
+      { left: rect.left, top: rect.top, bottom: rect.bottom },
+      { width: menu?.offsetWidth || 168, height: menu?.offsetHeight || 0 },
+      { width: window.innerWidth, height: window.innerHeight },
+    );
+    // 相同位置返回原对象，避免 layout effect 测量后反复 setState。
+    setAgentMenuPosition((previous) => (
+      previous && previous.left === position.left && previous.top === position.top
+        ? previous
+        : position
+    ));
   }, []);
+
+  // 菜单渲染前拿不到高度，挂载后按真实尺寸再定位一次（在浏览器绘制前完成，不会闪）。
+  useLayoutEffect(() => {
+    if (!showAgentPicker || !agentMenuPosition) return;
+    updateAgentMenuPosition();
+  }, [showAgentPicker, agentMenuPosition, updateAgentMenuPosition]);
 
   useEffect(() => {
     if (!showAgentPicker) {

@@ -1,4 +1,5 @@
 import { writeFile, rename, unlink } from "fs/promises";
+import { formatFsError } from "./fs-errors";
 
 export const MAX_WRITE_TEXT_BYTES = 10 * 1024 * 1024; // 10 MB — matches readFile limit
 
@@ -11,7 +12,7 @@ export async function writeTextFile(
   content: string,
 ): Promise<{ success: boolean; error?: string }> {
   if (typeof filePath !== "string" || !filePath.trim()) {
-    return { success: false, error: "Invalid file path" };
+    return { success: false, error: "文件路径不能为空" };
   }
   if (typeof content !== "string") {
     return { success: false, error: "Invalid file content" };
@@ -31,6 +32,6 @@ export async function writeTextFile(
     } catch {
       // Ignore cleanup failures — the temp file may not exist.
     }
-    return { success: false, error: err instanceof Error ? err.message : String(err) };
+    return { success: false, error: formatFsError(err, filePath) };
   }
 }

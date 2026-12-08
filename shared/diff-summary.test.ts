@@ -78,24 +78,18 @@ describe("shared diff summary", () => {
     ]);
   });
 
-  it("keeps a written source file visible even without a patch", () => {
-    // 源码文件被写入工具触碰、但拿不到修改前内容时，不能让它在 diff 面板
-    // 和产物清单里同时消失。这里保留文件行，由 UI 提示无法生成差异。
+  it("drops a written source file that has no patch or change counts", () => {
+    // 内容没有变化时，工具仍可能留下 written 动作。没有补丁、也没有增删
+    // 计数的条目只会显示成 +0 -0「无法生成差异」，不再占 diff 面板。
     const summary = buildDiffSummary([
       { file: "src/new.ts", action: "written", additions: 0, deletions: 0, status: "modified" },
     ]);
-    expect(summary.files).toEqual([{
-      file: "src/new.ts",
-      patches: [],
-      additions: 0,
-      deletions: 0,
-      status: "modified",
-    }]);
+    expect(summary.files).toEqual([]);
   });
 
-  it("keeps a written file whose action was stripped into a changed marker", () => {
-    // tool_end 事件会把 action/patch 剥离，只留下 changed 标记；它仍然
-    // 是「这个文件被写过」的证据，不能因此从 diff 面板消失。
+  it("drops a changed marker that carries no diff data", () => {
+    // tool_end 事件会把 action/patch 剥离，只留下 changed 标记。标记本身
+    // 不代表内容变化，不能让它单独撑起一个 diff 面板。
     const result = collectProcessDiffs({ entries: [{
       id: "tool-end",
       files: [{ file: "src/a.ts", changed: true }],
@@ -108,7 +102,7 @@ describe("shared diff summary", () => {
       status: "modified",
       changed: true,
     }]);
-    expect(buildDiffSummary(result).files.map((file) => file.file)).toEqual(["src/a.ts"]);
+    expect(buildDiffSummary(result).files).toEqual([]);
   });
 
   it("does not turn a written artifact into a diff entry", () => {

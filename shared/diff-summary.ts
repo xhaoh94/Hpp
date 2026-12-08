@@ -1,5 +1,3 @@
-import { isSourceFilePath } from "./source-file";
-
 export type DiffLike = {
   file: string;
   patch?: string;
@@ -7,7 +5,7 @@ export type DiffLike = {
   deletions?: number;
   status?: string;
   statusExplicit?: boolean;
-  /** 工具动作（written/edited/read…）；决定没有 patch 的源码文件是否进 diff 面板。 */
+  /** 工具动作（written/edited/read…）。 */
   action?: string;
   /** 工具结束时保留的写入标记（见 withoutToolDiffPayload）。 */
   changed?: boolean;
@@ -24,26 +22,20 @@ export type DiffFileSummary = {
   status?: string;
 };
 
-/** 会产出文件变更的工具动作。 */
-const CHANGE_ACTIONS = new Set([
-  "written", "edited", "modified", "created", "new", "added", "deleted",
-]);
+/** 上游明确标注的文件生命周期变更。 */
 const LIFECYCLE_STATUSES = new Set(["added", "created", "deleted"]);
-
-export const isProducingDiffAction = (action?: string) =>
-  CHANGE_ACTIONS.has(String(action || "").toLowerCase());
 
 /**
  * 「确认发生了变更，但拿不到可展示的 diff」。
  *
- * 源码文件只要被写入工具触碰，就必须留在 diff 面板里；否则它既进不了
- * 产物（源码被排除），也不进 diff，用户会以为这次什么都没改。UI 对这种
- * 条目显示文件行并提示「无法生成差异」，而不是静默丢弃。
+ * 只有上游明确声明的新建/删除生命周期才算：空文件没有内容差异，但文件本身
+ * 被创建或删除是真实变更，审核撤销需要把它建回来或删掉。
+ *
+ * 仅在工具事件上留下 changed 标记、却没有任何补丁或增删计数的条目不算变更：
+ * 它通常来自「内容与之前完全一致」的写入，展示 +0 -0 只会制造噪音。
  */
 export const isChangeWithoutDiff = (diff: DiffLike): boolean => (
-  (diff.statusExplicit === true && LIFECYCLE_STATUSES.has(String(diff.status || "")))
-  || (isSourceFilePath(diff.file)
-    && (isProducingDiffAction(diff.action) || diff.changed === true))
+  diff.statusExplicit === true && LIFECYCLE_STATUSES.has(String(diff.status || ""))
 );
 
 type DiffFileAccumulator = DiffFileSummary & {

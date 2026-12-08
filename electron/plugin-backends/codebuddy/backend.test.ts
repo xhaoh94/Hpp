@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildStreamJsonUserMessage, CodebuddyAgent } from "./backend";
+import { buildStreamJsonUserMessage, CodebuddyAgent, resolveCodebuddyAutocompactPercent } from "./backend";
 
 type MutableCodebuddyAgent = {
   turnActive: boolean;
@@ -18,6 +18,11 @@ type MutableCodebuddyAgent = {
   resolveSelectedSkill: (action?: { kind?: string; name?: string }) => unknown;
   proc: { stdin: { write: (text: string) => void; writableEnded: boolean; destroyed: boolean; end: () => void }; exitCode: number | null } | null;
   pendingGuidance: number;
+  stdoutTail: string;
+  stderrTail: string;
+  resultSeen: boolean;
+  autoCompactedDuringTurn: boolean;
+  compactionResumeAttempts: number;
 };
 
 const mutable = (agent: CodebuddyAgent) => agent as unknown as MutableCodebuddyAgent;
@@ -662,5 +667,242 @@ describe("CodebuddyAgent plan", () => {
       ["步骤一", "pending"],
       ["步骤二", "running"],
     ]);
+  });
+});
+
+describe("CodebuddyAgent 提前退出诊断", () => {
+  it("stderr 里的网络诊断会给出可操作提示", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    startChatTurn(agent);
+    mutable(agent).stderrTail = "TLS handshake failed: certificate verify error\n";
+
+    mutable(agent).handleClose(1, 1);
+
+    const error = events.find((event) => event.type === "process_event" && event.entryType === "error");
+    expect(error).toMatchObject({ title: "CodeBuddy CLI 无法连接服务" });
+    expect(String(error?.detail)).toContain("TLS handshake failed");
+    expect(String(error?.detail)).toContain("代理");
+    expect(mutable(agent).turnActive).toBe(false);
+  });
+
+  it("stdout 里的工具输出只作为线索，不误判成网络故障", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    startChatTurn(agent);
+    // Agent 自己跑 bash 打印的 handshake 日志不能当成 CLI 连不上服务。
+    mutable(agent).stdoutTail = "entries all fail handshake: unexpected EOF\n";
+
+    mutable(agent).handleClose(1, 1);
+
+    const error = events.find((event) => event.type === "process_event" && event.entryType === "error");
+    expect(error).toMatchObject({ title: "CodeBuddy CLI 提前退出" });
+    expect(String(error?.detail)).toContain("entries all fail handshake");
+    expect(String(error?.detail)).not.toContain("代理");
+  });
+
+  it("认证失败时换标题并提示重新登录", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    startChatTurn(agent);
+    mutable(agent).stderrTail = "HTTP 401 Unauthorized: invalid token\n";
+
+    mutable(agent).handleClose(1, 1);
+
+    const error = events.find((event) => event.type === "process_event" && event.entryType === "error");
+    expect(error).toMatchObject({ title: "CodeBuddy CLI 认证失败" });
+    expect(String(error?.detail)).toContain("重新登录");
+  });
+
+  it("result 已经到达时正常收尾，不报提前退出", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    startChatTurn(agent);
+    mutable(agent).resultSeen = true;
+
+    mutable(agent).handleClose(1, 0);
+
+    expect(events.some((event) => event.type === "process_event" && event.entryType === "error")).toBe(false);
+    expect(events.some((event) => event.type === "agent_end")).toBe(true);
+  });
+
+  it("没有输出时也说明退出码和排查方向", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    startChatTurn(agent);
+
+    mutable(agent).handleClose(1, 2);
+
+    const error = events.find((event) => event.type === "process_event" && event.entryType === "error");
+    expect(error).toMatchObject({ title: "CodeBuddy CLI 提前退出" });
+    expect(String(error?.detail)).toContain("code=2");
+    expect(String(error?.detail)).toContain("网络连接");
+  });
+});
+
+describe("CodebuddyAgent 插话与收尾竞态", () => {
+  const makeStdIn = () => ({
+    write: vi.fn(),
+    writableEnded: false,
+    destroyed: false,
+    end: vi.fn(),
+  });
+
+  it("result 之后拒绝插话，让队列改走新回合", async () => {
+    const agent = new CodebuddyAgent("session-one");
+    Object.assign(mutable(agent), {
+      turnActive: true,
+      turnRevision: 1,
+      turnKind: "chat",
+      resultSeen: true,
+      proc: { stdin: makeStdIn(), exitCode: null },
+    });
+
+    await expect(agent.sendGuidance("插话")).rejects.toThrow("SESSION_NOT_RUNNING");
+  });
+
+  it("result 后留出插话窗口，不立即关闭 stdin", () => {
+    vi.useFakeTimers();
+    try {
+      const agent = new CodebuddyAgent("session-one");
+      const stdin = makeStdIn();
+      Object.assign(mutable(agent), {
+        turnActive: true,
+        turnRevision: 1,
+        turnKind: "chat",
+        proc: { stdin, exitCode: null },
+      });
+
+      mutable(agent).handleLine(line({ type: "result", is_error: false }), 1);
+      expect(stdin.end).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(200);
+      expect(stdin.end).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+});
+
+describe("CodebuddyAgent 上下文压缩中断恢复", () => {
+  const makeAgent = () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    const spawnTurn = vi.fn(() => ({ ok: true as const }));
+    Object.assign(mutable(agent), {
+      turnActive: true,
+      turnRevision: 1,
+      turnKind: "chat",
+      lastTurnOptions: { permissionMode: "auto" },
+      resolveCli: () => ({ scriptPath: "codebuddy", bundled: false }),
+      spawnTurn,
+    });
+    return { agent, events, spawnTurn };
+  };
+
+  it("compact_boundary 后进程退出会提示并自动续跑一次", () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, events, spawnTurn } = makeAgent();
+      mutable(agent).handleLine(line({ type: "system", subtype: "compact_boundary", uuid: "auto-1" }), 1);
+      mutable(agent).handleClose(1, 0);
+
+      expect(events.some((event) => (
+        event.type === "process_event"
+        && event.entryType === "info"
+        && String(event.title).includes("正在自动继续")
+      ))).toBe(true);
+      // 这是“压缩后接上”，不是任务失败，不能弹红错。
+      expect(events.some((event) => event.type === "process_event" && event.entryType === "error")).toBe(false);
+
+      vi.advanceTimersByTime(1);
+      expect(spawnTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("error result 里的 CompactionAbortError 同样走续跑", () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, events, spawnTurn } = makeAgent();
+      mutable(agent).handleLine(line({ type: "system", subtype: "compact_boundary", uuid: "auto-2" }), 1);
+      mutable(agent).handleLine(line({
+        type: "result",
+        is_error: true,
+        errors: ["SessionCompactionAbortError: Session aborted by context compaction"],
+      }), 1);
+      mutable(agent).handleClose(1, 0);
+
+      expect(events.some((event) => (
+        event.type === "process_event" && String(event.title).includes("正在自动继续")
+      ))).toBe(true);
+      expect(events.some((event) => event.type === "process_event" && event.entryType === "error")).toBe(false);
+
+      vi.advanceTimersByTime(1);
+      expect(spawnTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("压缩后正常给出 result 时不再续跑", () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, events, spawnTurn } = makeAgent();
+      mutable(agent).handleLine(line({ type: "system", subtype: "compact_boundary", uuid: "auto-3" }), 1);
+      mutable(agent).handleLine(line({ type: "result", is_error: false }), 1);
+      mutable(agent).handleClose(1, 0);
+
+      expect(events.some((event) => (
+        event.type === "process_event" && String(event.title).includes("正在自动继续")
+      ))).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(spawnTurn).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("同一用户回合只自动续跑一次，避免压缩死循环", () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, events, spawnTurn } = makeAgent();
+      mutable(agent).compactionResumeAttempts = 1;
+      mutable(agent).handleLine(line({ type: "system", subtype: "compact_boundary", uuid: "auto-4" }), 1);
+      mutable(agent).handleClose(1, 0);
+
+      expect(events.some((event) => (
+        event.type === "process_event" && String(event.title).includes("正在自动继续")
+      ))).toBe(false);
+      // 不能静默停住：连续压缩中断时要让用户知道可以手动发“继续”。
+      expect(events.some((event) => (
+        event.type === "process_event" && String(event.title).includes("任务仍未继续")
+      ))).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(spawnTurn).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("resolveCodebuddyAutocompactPercent", () => {
+  it("把 Hpp 的会话阈值原样下发给 CLI", () => {
+    expect(resolveCodebuddyAutocompactPercent(40)).toBe("40");
+    expect(resolveCodebuddyAutocompactPercent(60)).toBe("60");
+  });
+
+  it("未设置或禁用自动压缩时用保守默认值", () => {
+    expect(resolveCodebuddyAutocompactPercent(undefined)).toBe("85");
+    expect(resolveCodebuddyAutocompactPercent(null)).toBe("85");
+    expect(resolveCodebuddyAutocompactPercent(100)).toBe("85");
+  });
+
+  it("限制在 CLI 可接受的范围内", () => {
+    expect(resolveCodebuddyAutocompactPercent(5)).toBe("10");
+    expect(resolveCodebuddyAutocompactPercent(99)).toBe("95");
+    expect(resolveCodebuddyAutocompactPercent(Number.NaN)).toBe("85");
   });
 });

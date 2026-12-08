@@ -216,7 +216,7 @@ describe("ProjectCard lifecycle regression constraints", () => {
     expect(saveHandler).toContain("syncDefaultWorkspace(path)");
     expect(projectCardSource).toContain("{!isDefaultWorkspace && (");
     expect(projectViewSource).toContain("defaultWorkspaceProject");
-    expect(projectViewSource).toContain("draggableProjects = projects.filter");
+    expect(projectViewSource).toContain("draggableProjects = visibleProjects.filter");
   });
 });
 

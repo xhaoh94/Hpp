@@ -64,6 +64,33 @@
   background-color: var(--bg-tertiary);
 }
 
+.sidebar-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 新增项目左侧的过滤开关：沿用 .btn-add 的方框按钮样式，开启时高亮。 */
+.sidebar-stale-filter-button[aria-pressed="true"] {
+  color: var(--accent-color);
+  border-color: color-mix(in srgb, var(--accent-color) 55%, var(--border-color));
+  background: color-mix(in srgb, var(--accent-color) 12%, transparent);
+}
+
+.sidebar-stale-filter-button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 32%, transparent);
+  outline-offset: 2px;
+}
+
+.project-hidden-hint {
+  padding: 10px 8px 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: center;
+}
+
 .project-form,
 .project-edit {
   padding: 8px;
@@ -722,7 +749,7 @@
   z-index: 1100;
   display: flex;
   width: 168px;
-  max-height: 220px;
+  max-height: min(220px, calc(100vh - 16px));
   flex-direction: column;
   gap: 2px;
   padding: 4px;

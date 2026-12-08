@@ -106,7 +106,7 @@ export function normalizeAgentSubagentConfig(value: unknown): AgentSubagentConfi
     maxAutoWakeTurns: clampInteger(input.maxAutoWakeTurns, 1, 10, 3),
     backgroundTimeoutMs: clampInteger(
       input.backgroundTimeoutMs,
-      60_000,
+      0,
       MAX_AGENT_SUBAGENT_BACKGROUND_TIMEOUT_MS,
       MAX_AGENT_SUBAGENT_BACKGROUND_TIMEOUT_MS,
     ),

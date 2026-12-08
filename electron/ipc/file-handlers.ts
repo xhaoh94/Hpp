@@ -1,7 +1,7 @@
 import { ipcMain, dialog, BrowserWindow, shell, app, nativeImage } from "electron";
 import { readdir, readFile, access, stat, open, writeFile, mkdir } from "fs/promises";
 import { writeTextFile } from "./write-text-file";
-import { basename, dirname, extname, join } from "path";
+import { basename, extname, join } from "path";
 import { createHash } from "crypto";
 import { homedir } from "os";
 import { commandExists } from "../utils/command-utils";
@@ -15,8 +15,11 @@ import type {
 } from "../../shared/review-undo";
 import { isFileEntryExcluded, normalizeFileFilters } from "../../shared/file-filters";
 import { collectProjectFileIndex } from "./project-file-indexer";
+import { findProjectFileInTree } from "./project-file-finder";
 import { startFileWatch, stopFileWatch } from "./file-watchers";
 import { getHppDataDir } from "../utils/hpp-data-dir";
+import { formatFsError } from "./fs-errors";
+import { revealTargetInFileManager } from "./reveal-target";
 
 const SEARCH_RESULT_LIMIT = 50;
 const MAX_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024;
@@ -50,7 +53,7 @@ interface PathAttachmentInfo {
 const getPathAttachmentInfo = async (targetPath: string): Promise<PathAttachmentInfo> => {
   const info = await stat(targetPath);
   if (!info.isFile() && !info.isDirectory()) {
-    throw new Error("Path is not a file or folder");
+    throw new Error("路径不是文件或文件夹");
   }
   return {
     name: basename(targetPath) || targetPath,
@@ -93,31 +96,28 @@ export function registerFileHandlers() {
 
   ipcMain.handle("fs:showItemInFolder", async (_event, targetPath: string) => {
     if (typeof targetPath !== "string" || !targetPath.trim()) {
-      return { success: false, error: "Path is required" };
+      return { success: false, error: "文件路径不能为空" };
     }
     try {
-      await stat(targetPath);
-      // Electron delegates this to the native shell (SHOpenFolderAndSelectItems
-      // on Windows), which opens the file manager and selects the target atomically.
-      shell.showItemInFolder(targetPath);
-      return { success: true };
+      return await revealTargetInFileManager(targetPath, shell);
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return { success: false, error: formatFsError(error, targetPath) };
     }
   });
 
   // 用系统默认程序打开单个文件（HTML/SVG 会在默认浏览器里渲染效果）。
   ipcMain.handle("fs:openPath", async (_event, targetPath: string) => {
     if (typeof targetPath !== "string" || !targetPath.trim()) {
-      return { success: false, error: "Path is required" };
+      return { success: false, error: "文件路径不能为空" };
     }
     try {
       const info = await stat(targetPath).catch(() => null);
-      if (!info?.isFile()) return { success: false, error: "文件不存在" };
+      if (!info) return { success: false, error: `文件不存在：${targetPath}` };
+      if (!info.isFile()) return { success: false, error: `路径不是文件：${targetPath}` };
       const error = await shell.openPath(targetPath);
-      return error ? { success: false, error } : { success: true };
+      return error ? { success: false, error: `无法打开文件：${error}（${targetPath}）` } : { success: true };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return { success: false, error: formatFsError(error, targetPath) };
     }
   });
 
@@ -157,7 +157,7 @@ export function registerFileHandlers() {
     }
     try {
       const info = await stat(targetPath).catch(() => null);
-      if (!info?.isDirectory()) return { success: false, error: "项目目录不存在" };
+      if (!info?.isDirectory()) return { success: false, error: `项目目录不存在：${targetPath}` };
       // 用轻量探测（跟菜单同一套），既避免慢的扩展版本查询，也覆盖 Zed。
       const targets = await listInstalledEditors();
       const target = targets.find((item) => item.id === editorId);
@@ -169,7 +169,7 @@ export function registerFileHandlers() {
       await runCli(target.cliPath, [targetPath], 15000);
       return { success: true };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return { success: false, error: formatFsError(error, targetPath) };
     }
   });
 
@@ -177,22 +177,12 @@ export function registerFileHandlers() {
   // 路径不存在时退化为打开父目录，让用户至少落到正确的位置。
   ipcMain.handle("fs:revealPath", async (_event, targetPath: string) => {
     if (typeof targetPath !== "string" || !targetPath.trim()) {
-      return { success: false, error: "Path is required" };
+      return { success: false, error: "文件路径不能为空" };
     }
     try {
-      const info = await stat(targetPath).catch(() => null);
-      if (info?.isDirectory()) {
-        const error = await shell.openPath(targetPath);
-        return error ? { success: false, error } : { success: true };
-      }
-      if (info) {
-        shell.showItemInFolder(targetPath);
-        return { success: true };
-      }
-      shell.showItemInFolder(dirname(targetPath));
-      return { success: true };
+      return await revealTargetInFileManager(targetPath, shell);
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return { success: false, error: formatFsError(error, targetPath) };
     }
   });
 
@@ -213,10 +203,10 @@ export function registerFileHandlers() {
       await mkdir(previewDir, { recursive: true });
       await writeFile(previewPath, code, "utf8");
       const error = await shell.openPath(previewPath);
-      if (error) return { success: false, error };
+      if (error) return { success: false, error: `无法打开预览：${error}（${previewPath}）` };
       return { success: true, path: previewPath };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return { success: false, error: formatFsError(error, previewPath) };
     }
   });
 
@@ -264,12 +254,12 @@ export function registerFileHandlers() {
 
   ipcMain.handle("fs:readFile", async (_event, filePath: string) => {
     if (typeof filePath !== "string" || !filePath.trim()) {
-      return { success: false, error: "Invalid file path" };
+      return { success: false, error: "文件路径不能为空" };
     }
     try {
       const info = await stat(filePath);
       if (!info.isFile()) {
-        return { success: false, error: "Path is not a file" };
+        return { success: false, error: `路径不是文件：${filePath}` };
       }
 
       // For large files: only probe 8 KB for binary detection.
@@ -297,7 +287,7 @@ export function registerFileHandlers() {
       }
       return { success: true, content: buffer.toString("utf-8") };
     } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
+      return { success: false, error: formatFsError(err, filePath) };
     }
   });
 
@@ -307,33 +297,33 @@ export function registerFileHandlers() {
 
   ipcMain.handle("fs:readFileDataUrl", async (_event, filePath: string) => {
     if (typeof filePath !== "string" || !filePath.trim()) {
-      return { success: false, error: "Invalid file path" };
+      return { success: false, error: "文件路径不能为空" };
     }
     const mimeType = getImageMimeType(filePath);
     if (!mimeType) {
-      return { success: false, error: "Unsupported image file type" };
+      return { success: false, error: `不支持的图片格式：${filePath}` };
     }
     try {
       const info = await stat(filePath);
-      if (!info.isFile()) return { success: false, error: "Path is not a file" };
+      if (!info.isFile()) return { success: false, error: `路径不是文件：${filePath}` };
       if (info.size > MAX_IMAGE_PREVIEW_BYTES) {
-        return { success: false, error: "Image is too large to preview (maximum 25 MiB)" };
+        return { success: false, error: `图片过大，无法预览（最大 25MB）：${filePath}` };
       }
       const content = await readFile(filePath);
       return { success: true, dataUrl: `data:${mimeType};base64,${content.toString("base64")}` };
     } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
+      return { success: false, error: formatFsError(err, filePath) };
     }
   });
 
   ipcMain.handle("fs:statPath", async (_event, filePath: string) => {
     if (typeof filePath !== "string" || !filePath.trim()) {
-      return { success: false, error: "Invalid file path" };
+      return { success: false, error: "文件路径不能为空" };
     }
     try {
       return { success: true, attachment: await getPathAttachmentInfo(filePath) };
     } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
+      return { success: false, error: formatFsError(err, filePath) };
     }
   });
 
@@ -351,52 +341,10 @@ export function registerFileHandlers() {
   // 中间目录（如 Unity 的 `Unity/Assets/`）。直接命中失败时按路径后缀在项目树里
   // 找第一个匹配文件，避免「找不到文件」误报。
   ipcMain.handle("fs:findProjectFile", async (_event, relativePath: string, projectPath: string) => {
-    const root = (typeof projectPath === "string" ? projectPath.trim() : "").replace(/[\\/]+$/, "");
+    const root = typeof projectPath === "string" ? projectPath.trim() : "";
     const raw = typeof relativePath === "string" ? relativePath.trim() : "";
     if (!root || !raw) return null;
-    const target = raw
-      .replace(/(?::\d+){1,2}$/, "")
-      .replace(/[\\/]+$/, "")
-      .replace(/^[.][\\/]/, "")
-      .replace(/\\/g, "/")
-      .toLowerCase();
-    if (!target || target.includes("..") || target.startsWith("/")) return null;
-
-    const skipDirs = new Set(["node_modules", ".git", "library", "obj", "bin", ".vs", "dist", "out", "target", "build"]);
-    const maxDepth = 12;
-    const visited = new Set<string>();
-    let found: string | null = null;
-
-    async function walk(dir: string, depth: number): Promise<boolean> {
-      if (found || depth > maxDepth) return !!found;
-      let entries;
-      try {
-        entries = await readdir(dir, { withFileTypes: true });
-      } catch {
-        return false;
-      }
-      for (const entry of entries) {
-        if (found) break;
-        const fullPath = join(dir, entry.name);
-        const key = fullPath.toLowerCase();
-        if (visited.has(key)) continue;
-        visited.add(key);
-        if (entry.isDirectory()) {
-          if (skipDirs.has(entry.name.toLowerCase())) continue;
-          if (await walk(fullPath, depth + 1)) return true;
-        } else {
-          const normalized = fullPath.replace(/\\/g, "/").toLowerCase();
-          if (normalized.endsWith(`/${target}`) || normalized === target) {
-            found = fullPath;
-            return true;
-          }
-        }
-      }
-      return !!found;
-    }
-
-    await walk(root, 0);
-    return found;
+    return findProjectFileInTree(root, raw);
   });
 
   ipcMain.handle(
@@ -500,7 +448,7 @@ export function registerFileHandlers() {
         return {
           canceled: false,
           success: false,
-          error: error instanceof Error ? error.message : String(error),
+          error: formatFsError(error),
         };
       }
     },

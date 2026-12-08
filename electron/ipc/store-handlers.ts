@@ -38,6 +38,8 @@ const getLegacySessionMessagesJsonPath = () => join(getHppDataDir(), "sessionMes
 const VACUUM_MIN_FREE_PAGES = 64;
 const VACUUM_FREE_PAGE_RATIO = 0.2;
 let sessionMessagesDb: DatabaseSync | null = null;
+/** 历史行的正文索引只回填一次；写入路径会同步维护，之后不再全量扫描。 */
+let sessionSearchIndexBackfilled = false;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -82,6 +84,24 @@ function getSessionMessagesDb(): DatabaseSync {
     CREATE TABLE IF NOT EXISTS session_message_sessions (
       session_id TEXT PRIMARY KEY,
       updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_message_search (
+      session_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL,
+      role TEXT NOT NULL,
+      timestamp INTEGER NOT NULL,
+      content TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_message_search_updated
+      ON session_message_search (updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_session_message_search_session
+      ON session_message_search (session_id, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS session_message_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
     );
   `);
   sessionMessagesDb = db;
@@ -166,6 +186,7 @@ function importLegacySessionMessages(db: DatabaseSync): void {
 export function closeStoreDatabases(): void {
   const db = sessionMessagesDb;
   sessionMessagesDb = null;
+  sessionSearchIndexBackfilled = false;
   if (!db) return;
   try {
     db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
@@ -234,50 +255,98 @@ function loadSessionMessages(sessionId: string): unknown {
 }
 
 /**
+ * 搜索索引只存正文与展示所需字段。完整 payload 单条可达几百 KB（工具输出、附件），
+ * 直接在 payload 上 LIKE 要扫整库十几 MB，而且在主进程同步执行会卡住输入。
+ * 索引表里正文只占 payload 的极小一部分，旧库在第一次搜索时回填一次。
+ */
+function ensureSessionSearchIndex(db: DatabaseSync): void {
+  if (sessionSearchIndexBackfilled) return;
+  // 回填要扫一遍完整 payload（重度用户可能几百 MB），只做一次并落标记；
+  // 之后新增/删除都由写入路径同步维护，启动后第一次搜索不再全表扫描。
+  const marker = db
+    .prepare("SELECT value FROM session_message_meta WHERE key = 'search-index-version'")
+    .get() as { value?: unknown } | undefined;
+  if (marker?.value !== "1") {
+    db.exec(`
+      INSERT OR REPLACE INTO session_message_search
+        (session_id, message_id, sequence, role, timestamp, content, updated_at)
+      SELECT
+        session_id,
+        message_id,
+        sequence,
+        COALESCE(json_extract(payload, '$.role'), 'assistant'),
+        COALESCE(json_extract(payload, '$.timestamp'), 0),
+        json_extract(payload, '$.content'),
+        updated_at
+      FROM session_message_rows
+      WHERE json_valid(payload)
+        AND length(COALESCE(json_extract(payload, '$.content'), '')) > 0
+        AND NOT EXISTS (
+          SELECT 1 FROM session_message_search existing
+          WHERE existing.session_id = session_message_rows.session_id
+            AND existing.message_id = session_message_rows.message_id
+        )
+    `);
+    db.prepare(
+      "INSERT OR REPLACE INTO session_message_meta (key, value) VALUES ('search-index-version', '1')",
+    ).run();
+  }
+  sessionSearchIndexBackfilled = true;
+}
+
+/**
  * 跨会话搜索消息正文。
  *
- * SQL 的 LIKE 只是粗筛（payload 里还有字段名、路径等），命中后必须在 JS 里再确认正文包含关键词，
- * 否则搜 "user" 会把每一条 role 字段都算进来。
+ * 查询只命中 session_message_search 的正文列，不再解析完整 payload；
+ * LIKE 只是粗筛，命中后仍要在 JS 里确认正文包含关键词（转义与大小写差异）。
  */
 function searchSessionMessages(query: string, limit = 80, sessionIds?: string[]): SessionSearchHit[] {
   const needle = typeof query === "string" ? query.trim() : "";
   if (needle.length < 2) return [];
-  const scope = Array.isArray(sessionIds) && sessionIds.length > 0
-    ? new Set(sessionIds.filter((id): id is string => typeof id === "string"))
+  const scope = Array.isArray(sessionIds)
+    ? [...new Set(sessionIds.filter((id): id is string => typeof id === "string" && !!id))]
     : null;
+  if (scope && scope.length === 0) return [];
   const cap = Math.min(Math.max(Number(limit) || 80, 1), 200);
   const db = getSessionMessagesDb();
-  const escaped = needle.replace(/[\\%_]/g, (char) => `\\${char}`);
-  const rows = db.prepare(
-    "SELECT session_id, message_id, sequence, payload FROM session_message_rows WHERE payload LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?",
-  ).all(`%${escaped}%`, cap * 4) as Array<{
-    session_id?: unknown;
-    message_id?: unknown;
-    sequence?: unknown;
-    payload?: unknown;
-  }>;
+  ensureSessionSearchIndex(db);
+  // 用 ! 作 LIKE 转义符：反斜杠要穿过 TS 模板字符串与 SQL 两层转义，容易被吞成空串。
+  const escaped = needle.replace(/[!%_]/g, (char) => `!${char}`);
+  const pattern = `%${escaped}%`;
+  const columns = "session_id, message_id, sequence, role, timestamp, content";
+  // 本项目会话用 json_each 展开，避免几百个占位符；尽量只扫本项目的索引行。
+  const rows = (scope
+    ? db.prepare(
+        `SELECT ${columns} FROM session_message_search
+         WHERE session_id IN (SELECT value FROM json_each(?))
+           AND content LIKE ? ESCAPE '!'
+         ORDER BY updated_at DESC LIMIT ?`,
+      ).all(JSON.stringify(scope), pattern, cap * 4)
+    : db.prepare(
+        `SELECT ${columns} FROM session_message_search
+         WHERE content LIKE ? ESCAPE '!'
+         ORDER BY updated_at DESC LIMIT ?`,
+      ).all(pattern, cap * 4)) as Array<{
+        session_id?: unknown;
+        message_id?: unknown;
+        sequence?: unknown;
+        role?: unknown;
+        timestamp?: unknown;
+        content?: unknown;
+      }>;
 
   const lowered = needle.toLowerCase();
   const hits: SessionSearchHit[] = [];
   for (const row of rows) {
-    if (typeof row.payload !== "string") continue;
-    let parsed: { role?: unknown; content?: unknown; timestamp?: unknown };
-    try {
-      parsed = JSON.parse(row.payload);
-    } catch {
-      continue;
-    }
-    const content = typeof parsed.content === "string" ? parsed.content : "";
-    if (!content || !content.toLowerCase().includes(lowered)) continue;
-    const sessionId = String(row.session_id || "");
-    if (scope && !scope.has(sessionId)) continue;
+    if (typeof row.content !== "string" || !row.content) continue;
+    if (!row.content.toLowerCase().includes(lowered)) continue;
     hits.push({
-      sessionId,
+      sessionId: String(row.session_id || ""),
       messageId: String(row.message_id || ""),
       sequence: Number(row.sequence) || 0,
-      role: typeof parsed.role === "string" ? parsed.role : "assistant",
-      snippet: buildSearchSnippet(content, needle),
-      timestamp: Number(parsed.timestamp) || 0,
+      role: typeof row.role === "string" && row.role ? row.role : "assistant",
+      snippet: buildSearchSnippet(row.content, needle),
+      timestamp: Number(row.timestamp) || 0,
     });
     if (hits.length >= cap) break;
   }
@@ -440,6 +509,7 @@ function saveSessionMessageChanges(sessionId: string, value: unknown): void {
   try {
     if (changes.replace) {
       db.prepare("DELETE FROM session_message_rows WHERE session_id = ?").run(normalizedSessionId);
+      db.prepare("DELETE FROM session_message_search WHERE session_id = ?").run(normalizedSessionId);
     }
     db.prepare(`
       INSERT INTO session_message_sessions (session_id, updated_at)
@@ -449,7 +519,13 @@ function saveSessionMessageChanges(sessionId: string, value: unknown): void {
     const deleteStatement = db.prepare(
       "DELETE FROM session_message_rows WHERE session_id = ? AND message_id = ?",
     );
-    for (const messageId of changes.deletedIds) deleteStatement.run(normalizedSessionId, messageId);
+    const deleteSearchStatement = db.prepare(
+      "DELETE FROM session_message_search WHERE session_id = ? AND message_id = ?",
+    );
+    for (const messageId of changes.deletedIds) {
+      deleteStatement.run(normalizedSessionId, messageId);
+      deleteSearchStatement.run(normalizedSessionId, messageId);
+    }
     const upsertStatement = db.prepare(`
       INSERT INTO session_message_rows (session_id, message_id, sequence, payload, updated_at)
       VALUES (?, ?, ?, ?, ?)
@@ -458,9 +534,37 @@ function saveSessionMessageChanges(sessionId: string, value: unknown): void {
         payload = excluded.payload,
         updated_at = excluded.updated_at
     `);
+    // 正文索引与 payload 同事务写入；payload 里绝大部分是工具输出与附件，
+    // 搜索只需要正文这一小段。
+    const upsertSearchStatement = db.prepare(`
+      INSERT INTO session_message_search
+        (session_id, message_id, sequence, role, timestamp, content, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_id, message_id) DO UPDATE SET
+        sequence = excluded.sequence,
+        role = excluded.role,
+        timestamp = excluded.timestamp,
+        content = excluded.content,
+        updated_at = excluded.updated_at
+    `);
     for (const { message, sequence } of changes.upserts) {
-      const messageId = (message as { id: string }).id;
+      const record = message as { id: string; content?: unknown; role?: unknown; timestamp?: unknown };
+      const messageId = record.id;
       upsertStatement.run(normalizedSessionId, messageId, sequence, JSON.stringify(message), now);
+      const content = typeof record.content === "string" ? record.content : "";
+      if (!content) {
+        deleteSearchStatement.run(normalizedSessionId, messageId);
+        continue;
+      }
+      upsertSearchStatement.run(
+        normalizedSessionId,
+        messageId,
+        sequence,
+        typeof record.role === "string" && record.role ? record.role : "assistant",
+        Number(record.timestamp) || 0,
+        content,
+        now,
+      );
     }
     db.exec("COMMIT");
   } catch (error) {
@@ -486,9 +590,11 @@ function deleteSessionMessageRows(
   db.exec("BEGIN");
   try {
     const rowStatement = db.prepare("DELETE FROM session_message_rows WHERE session_id = ?");
+    const searchStatement = db.prepare("DELETE FROM session_message_search WHERE session_id = ?");
     const sessionStatement = db.prepare("DELETE FROM session_message_sessions WHERE session_id = ?");
     for (const sessionId of ids) {
       rowStatement.run(sessionId);
+      searchStatement.run(sessionId);
       sessionStatement.run(sessionId);
     }
     db.exec("COMMIT");

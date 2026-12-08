@@ -31,6 +31,8 @@ const MAX_LIVE_OUTPUT_BYTES = 4 * 1024;
 const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
 const MAX_STDERR_BYTES = 8 * 1024;
 const MAX_MESSAGE_COUNT = 80;
+/** 单个后台任务最多保留的续聊轮次；每轮 output 最多 8KB。 */
+const MAX_BACKGROUND_ROUNDS = 20;
 /**
  * 同步子任务默认不设墙钟超时（0 = 不挂定时器）。
  *
@@ -65,19 +67,37 @@ const RPC_DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
  */
 const SUBAGENT_ALLOWED_DIALOG_METHODS = new Set(["confirm"]);
 
+/** worker 正在退出：终止子进程必须走同步 taskkill。 */
+let subagentProcessExiting = false;
+
 /** 只终止当前 SubAgent 拥有的进程组/进程树，不能影响 Hpp 或用户的其他 Node 进程。 */
-const killSubagentTree = (child, signal = "SIGTERM") => {
+const killSubagentTree = (child, signal = "SIGTERM", { sync = false } = {}) => {
   if (!child) return;
   if (process.platform === "win32" && child.pid) {
-    try {
-      spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
-        windowsHide: true,
-        stdio: "ignore",
-        timeout: 5000,
-      });
-      return;
-    } catch {
-      // 回退到直接终止；调用方仍会等待 hard deadline。
+    const args = ["/pid", String(child.pid), "/t", "/f"];
+    if (sync) {
+      try {
+        spawnSync("taskkill", args, {
+          windowsHide: true,
+          stdio: "ignore",
+          timeout: 5000,
+        });
+        return;
+      } catch {
+        // 回退到直接终止；调用方仍会等待 hard deadline。
+      }
+    } else {
+      try {
+        // 运行中停止不能阻塞事件循环：多个后台任务串行 taskkill 会把
+        // stopAll 的 2 秒预算吃光，worker 随后被宿主强杀。退出路径仍用
+        // 上面的同步分支（subagentProcessExiting），保证进程退出前完成回收。
+        const killer = spawn("taskkill", args, { windowsHide: true, stdio: "ignore" });
+        killer.on("error", () => { /* 回退由 hardAbortTimer 的 SIGKILL 兜底 */ });
+        killer.unref?.();
+        return;
+      } catch {
+        // 回退到直接终止。
+      }
     }
   }
   if (process.platform !== "win32" && child.pid) {
@@ -1102,17 +1122,26 @@ const runSingleAgent = async ({
         }, 25);
       };
       child.once("close", finish);
-      child.once("error", () => finish(1));
+      child.once("error", (error) => {
+        // spawn 失败（node 路径不存在、无执行权限、cwd 被删）没有 stdout，
+        // error.message 是唯一能说明原因的信息，不能让它丢在事件里。
+        const message = error instanceof Error ? error.message : String(error);
+        result.stderr = truncateText(
+          `${result.stderr}${result.stderr ? "\n" : ""}${message}`,
+          MAX_STDERR_BYTES,
+        );
+        finish(1);
+      });
       abortHandler = () => {
         if (aborted) return;
         aborted = true;
         try {
           if (interactive) writeRpc({ type: "abort" });
         } catch { /* ignore */ }
-        killSubagentTree(child, "SIGTERM");
+        killSubagentTree(child, "SIGTERM", { sync: subagentProcessExiting });
         hardAbortTimer = setTimeout(() => {
           if (!settled) {
-            killSubagentTree(child, "SIGKILL");
+            killSubagentTree(child, "SIGKILL", { sync: subagentProcessExiting });
             // child 的 close 事件可能被后代持有的 pipe 阻塞；主动结算任务。
             finish(1);
           }
@@ -1288,7 +1317,7 @@ export const normalizeHppSubagentConfig = (value) => {
     maxAutoWakeTurns: clampInteger(input.maxAutoWakeTurns, 1, 10, 3),
     backgroundTimeoutMs: clampInteger(
       input.backgroundTimeoutMs,
-      60_000,
+      0,
       MAX_BACKGROUND_TIMEOUT_MS,
       DEFAULT_BACKGROUND_TIMEOUT_MS,
     ),
@@ -1472,7 +1501,16 @@ const createSubagentRuntimeState = () => ({
   slotWaiters: [],
   pendingAutoWakeEntries: new Map(),
   autoWakeTimer: null,
-  pendingHostWake: null,
+  /** 已发出 triggerTurn、正在等宿主回执的批次；每批独立计时，互不覆盖。 */
+  pendingHostWakes: [],
+  /**
+   * 当前绑定的扩展 API。
+   *
+   * reload 会重新执行扩展工厂并 invalidate 旧 runner，旧闭包捕获的 pi
+   * 再调 sendMessage 会抛 stale。后台任务的 finalize 仍由旧闭包执行，所以
+   * 发送通道必须从共享 state 取最新实例，否则任务跑完了结果却送不出去。
+   */
+  pi: null,
   /** 会话正在销毁：不再向主会话投递任何后台事件/结果。 */
   disposed: false,
 });
@@ -1534,6 +1572,9 @@ export const createHppSubagentExtension = (options = {}) => {
   const extension = (pi) => {
   if (!pi || typeof pi.registerTool !== "function") return;
   const state = extension.__hppRuntimeState || (extension.__hppRuntimeState = createSubagentRuntimeState());
+  // reload 会重新执行本函数：把发送通道指向最新实例。即使配置已禁用、
+  // 本实例不再注册工具，旧后台任务完成时仍需要能送达结果。
+  state.pi = pi;
   // Hpp can hot-update the subagent config while this worker keeps running
   // ("SubAgent 设置" 保存不重建会话). Resolve the config on every use so a
   // changed profile/default model applies to the next subagent call instead
@@ -1583,7 +1624,14 @@ export const createHppSubagentExtension = (options = {}) => {
     ...(info.error ? { error: `提交隔离工作区失败：${info.error}` } : {}),
   });
   const finishWorktree = async (worktree, result, item, owner, { keepChanges = false } = {}) => {
-    const discard = !keepChanges && (result?.stopReason === "aborted" || result?.stopReason === "interrupted");
+    // 超时和输出长度上限都表示「这次尝试没有正常收尾」：提交半成品会
+    // 把不完整改动挂到 hpp-sub 分支，后续 subagent_apply 可能误合并。
+    const discard = !keepChanges && (
+      result?.stopReason === "aborted"
+      || result?.stopReason === "interrupted"
+      || result?.stopReason === "timeout"
+      || result?.stopReason === "length"
+    );
     let info;
     try {
       info = await finalizeSubagentWorktree(worktree, { taskId: worktree.id, discard });
@@ -1747,6 +1795,13 @@ export const createHppSubagentExtension = (options = {}) => {
 
   const toBackgroundResult = (entry) => {
     const result = isRecord(entry.result) ? entry.result : {};
+    // 上游断流被 Pi 报成 aborted 时，entry.status 已归为 error；这里也要
+    // 把 stopReason 改回 error，否则界面会按 aborted 显示「已中断」。
+    const stopReason = entry.status === "interrupted"
+      ? "aborted"
+      : entry.status === "error" && result.stopReason === "aborted"
+        ? "error"
+        : result.stopReason;
     return {
       ...toPublicResult({
         ...result,
@@ -1761,7 +1816,7 @@ export const createHppSubagentExtension = (options = {}) => {
         lastActivityAt: entry.lastActivityAt,
         liveOutput: entry.liveOutput,
         exitCode: isTerminalBackgroundStatus(entry.status) ? result.exitCode : -1,
-        stopReason: entry.status === "interrupted" ? "aborted" : result.stopReason,
+        stopReason,
       }),
       // 任务 id 稳定跨多轮续聊，监视窗停止/续聊都靠它。
       id: entry.id,
@@ -1908,9 +1963,12 @@ export const createHppSubagentExtension = (options = {}) => {
    * triggerTurn 是否真的拉起宿主回合，要等 confirmHostTurn 回执。
    */
   const sendResultPayload = (entries, options) => {
-    if (typeof pi.sendMessage !== "function") return false;
+    // 不能直接用闭包里的 pi：reload 后旧 runner 已失效，必须走共享 state
+    // 里的当前实例。旧闭包触发的 timer / finalize 也因此能投递到新会话。
+    const activePi = state.pi || pi;
+    if (typeof activePi?.sendMessage !== "function") return false;
     try {
-      pi.sendMessage(buildResultPayload(entries, options), options);
+      activePi.sendMessage(buildResultPayload(entries, options), options);
       return true;
     } catch {
       return false;
@@ -1928,9 +1986,8 @@ export const createHppSubagentExtension = (options = {}) => {
   };
 
   const clearPendingHostWake = () => {
-    if (!state.pendingHostWake) return;
-    clearTimeout(state.pendingHostWake.timer);
-    state.pendingHostWake = null;
+    for (const batch of state.pendingHostWakes) clearTimeout(batch.timer);
+    state.pendingHostWakes = [];
   };
 
   /**
@@ -1938,14 +1995,19 @@ export const createHppSubagentExtension = (options = {}) => {
    * 超时未确认（会话忙、被压缩挡住、扩展被 reload）就降级为 nextTurn，结果不丢。
    */
   const armHostWakeConfirmation = (entries) => {
-    clearPendingHostWake();
-    const timer = setTimeout(() => {
-      if (!state.pendingHostWake) return;
-      const pending = state.pendingHostWake;
-      state.pendingHostWake = null;
-      deliverEntries(pending.entries, { deliverAs: "nextTurn" });
+    // 等待回执期间这批结果已经交给宿主回合了，先从合并队列里摘掉：
+    // 否则下一批 flush 会把它们再拼进来，重复注入同一批结果。
+    for (const entry of entries) pendingAutoWakeEntries.delete(entry.id);
+    // 每批独立计时：防抖窗口重叠时，后一批不能清掉前一批的回执超时，
+    // 否则前一批既没确认也不会降级，下一次 flush 还可能重复投递。
+    const batch = { entries, taskIds: entries.map((entry) => entry.id), timer: null };
+    batch.timer = setTimeout(() => {
+      const index = state.pendingHostWakes.indexOf(batch);
+      if (index === -1) return;
+      state.pendingHostWakes.splice(index, 1);
+      deliverEntries(batch.entries, { deliverAs: "nextTurn" });
     }, HOST_WAKE_CONFIRM_TIMEOUT_MS);
-    state.pendingHostWake = { entries, taskIds: entries.map((entry) => entry.id), timer };
+    state.pendingHostWakes.push(batch);
   };
 
   /**
@@ -1985,12 +2047,14 @@ export const createHppSubagentExtension = (options = {}) => {
       pendingAutoWakeEntries.clear();
       return;
     }
+    // wait 已经把结果取走、或已投递过的条目不再参与合并；直接删掉，
+    // 避免长时间运行 + 反复 reload 时 Map 只增不减。超过重试上限的条目
+    // 暂时保留：reload 后的 session_start 会重置计数再给一次机会。
+    for (const [id, entry] of pendingAutoWakeEntries) {
+      if (entry.delivered || entry.notified) pendingAutoWakeEntries.delete(id);
+    }
     const entries = [...pendingAutoWakeEntries.values()]
-      .filter((entry) => (
-        !entry.delivered
-        && !entry.notified
-        && (entry.wakeAttempts || 0) <= MAX_AUTO_WAKE_ATTEMPTS
-      ));
+      .filter((entry) => (entry.wakeAttempts || 0) <= MAX_AUTO_WAKE_ATTEMPTS);
     if (entries.length === 0) return;
     const config = readSubagentConfig();
     if (!isSessionIdle()) {
@@ -2023,7 +2087,8 @@ export const createHppSubagentExtension = (options = {}) => {
   const notifyMainAgent = (entry) => {
     if (state.disposed) return;
     if (entry.delivered || entry.notified) return;
-    if (typeof pi.sendMessage !== "function") return;
+    const activePi = state.pi || pi;
+    if (typeof activePi?.sendMessage !== "function") return;
     const config = readSubagentConfig();
     if (!isSessionIdle()) {
       deliverEntries([entry], { deliverAs: "followUp" });
@@ -2048,10 +2113,16 @@ export const createHppSubagentExtension = (options = {}) => {
       clearTimeout(state.autoWakeTimer);
       state.autoWakeTimer = null;
     }
-    // 已发出 triggerTurn、还在等回执的那批：回执不会再来了，结果仍留在
-    // pendingAutoWakeEntries 里，继续走下面的补送逻辑。
+    // 已发出 triggerTurn、还在等回执的批次：回执不会再来了。它们在 arm
+    // 时已经从 pendingAutoWakeEntries 摘除，必须在这里显式合并回来，
+    // 否则一次「发新消息/停止」就会把这批结果静默丢掉。
+    const waiting = state.pendingHostWakes.flatMap((batch) => batch.entries);
     clearPendingHostWake();
-    const entries = [...pendingAutoWakeEntries.values()]
+    const candidates = new Map();
+    for (const entry of [...pendingAutoWakeEntries.values(), ...waiting]) {
+      candidates.set(entry.id, entry);
+    }
+    const entries = [...candidates.values()]
       .filter((entry) => !entry.delivered && !entry.notified);
     if (!deliver) {
       pendingAutoWakeEntries.clear();
@@ -2095,11 +2166,18 @@ export const createHppSubagentExtension = (options = {}) => {
     }
     entry.completedAt = Date.now();
     entry.lastActivityAt = entry.completedAt;
-    entry.status = result?.stopReason === "aborted"
-      ? "interrupted"
-      : isFailedResult(result)
-        ? "error"
-        : "completed";
+    // 上游流断开/内部重试耗尽时 Pi 也会报 aborted。区分「用户/宿主主动停」
+    // 与「上游失败」：前者是 interrupted，后者必须保留 error 语义，否则
+    // worktree 会被当成半成品丢弃，界面也看不到真正的失败。
+    const abortedByUpstream = result?.stopReason === "aborted"
+      && entry.controller?.signal?.aborted !== true
+      && Boolean(nonEmptyString(result?.errorMessage))
+      && RETRYABLE_UPSTREAM_ERROR.test(result.errorMessage);
+    entry.status = !isFailedResult(result)
+      ? "completed"
+      : result.stopReason === "aborted" && !abortedByUpstream
+        ? "interrupted"
+        : "error";
     entry.usage = entry.usage || createUsage();
     addUsage(entry.usage, result?.usage);
     entry.lastRoundUsage = result?.usage || entry.liveUsage || createUsage();
@@ -2120,6 +2198,9 @@ export const createHppSubagentExtension = (options = {}) => {
       startedAt: entry.roundStartedAt || entry.startedAt,
       completedAt: entry.completedAt,
     });
+    if (entry.rounds.length > MAX_BACKGROUND_ROUNDS) {
+      entry.rounds.splice(0, entry.rounds.length - MAX_BACKGROUND_ROUNDS);
+    }
     // 外层异常可能导致 todo 永远停在 in_progress；这里兜底回 pending。
     if (entry.todoId) {
       const todoStore = typeof getTodoStore === "function" ? getTodoStore() : null;
@@ -2141,9 +2222,67 @@ export const createHppSubagentExtension = (options = {}) => {
     pruneBackgroundTasks();
   };
 
+  /**
+   * 异步收尾的最后一层保险。
+   *
+   * finalize 里会调宿主注入的 todo store / plan 事件回调；那里再抛一次
+   * 就会变成未处理的 Promise rejection，worker 的 unhandledRejection 会
+   * 直接 exit(1)，连带杀掉主会话和所有子 Agent。任务本身已经跑完，
+   * 这里至少要把终态落盘并推给界面。
+   */
+  const finalizeBackgroundSafely = (entry, result) => {
+    try {
+      finalizeBackgroundEntry(entry, result);
+    } catch (error) {
+      try {
+        entry.result = isRecord(entry.result) ? entry.result : result;
+        entry.status = "error";
+        entry.completedAt = Date.now();
+        entry.lastActivityAt = entry.completedAt;
+        entry.currentActivity = error instanceof Error ? error.message : String(error);
+        if (entry.result) entry.result.errorMessage = entry.result.errorMessage || entry.currentActivity;
+        saveTask(entry);
+        emitBackgroundEntry(entry, true);
+        notifyMainAgent(entry);
+      } catch {
+        // 连兜底都失败时只能放弃：不能让异常冒泡到 worker 的全局 handler。
+      }
+    }
+  };
+
   const backgroundHint = registeredConfig.backgroundEnabled
     ? "\n\n后台派发：background:true 会立即返回任务 id，子 Agent 在后台运行；结果完成时会通知你。"
     : "";
+
+  /**
+   * reload 后接管旧实例尚未投递的结果。
+   *
+   * 旧 runner 被 invalidate 后，旧实例的重试链可能已经放弃（wakeAttempts 超过
+   * 上限），条目还留在共享 Map 里；只把 state.pi 换成新实例并不会自动重发。
+   * session_start 时清掉旧 timer、重置重试计数，由当前闭包重新排队。
+   */
+  const resumePendingAutoWake = () => {
+    if (state.disposed) return;
+    // 已经发出 triggerTurn、正在等宿主回执的批次由各自的 timer 处理；
+    // 这里再 flush 会把同一批结果重复注入。
+    if (state.pendingHostWakes.length > 0) return;
+    const pending = [...pendingAutoWakeEntries.values()]
+      .filter((entry) => !entry.delivered && !entry.notified);
+    if (state.autoWakeTimer) {
+      clearTimeout(state.autoWakeTimer);
+      state.autoWakeTimer = null;
+    }
+    if (pending.length === 0) {
+      // 顺手清掉 delivered / notified 的旧条目。
+      pendingAutoWakeEntries.clear();
+      return;
+    }
+    for (const entry of pending) entry.wakeAttempts = 0;
+    state.autoWakeTimer = setTimeout(flushAutoWake, 0);
+  };
+  if (typeof pi.on === "function") {
+    pi.on("session_start", () => { resumePendingAutoWake(); });
+  }
 
   const dispatchTool = {
     name: "subagent",
@@ -2804,9 +2943,9 @@ export const createHppSubagentExtension = (options = {}) => {
           const onUpdate = makeBackgroundUpdate(entry);
           try {
             const result = await entry.runRound({ signal: entry.controller.signal, onUpdate });
-            finalizeBackgroundEntry(entry, result);
+            finalizeBackgroundSafely(entry, result);
           } catch (error) {
-            finalizeBackgroundEntry(entry, {
+            finalizeBackgroundSafely(entry, {
               agent: entry.agent,
               task: entry.task,
               exitCode: 1,
@@ -3266,7 +3405,7 @@ export const createHppSubagentExtension = (options = {}) => {
   pi.registerTool({
     name: "subagent_wait",
     label: "Wait Subagents",
-    description: "等待后台子任务结束（或只看当前状态）。ids 不填时等待所有未结束的后台任务；timeoutMs:0 只查状态。",
+    description: "等待后台子任务结束（或只看当前状态）。ids 不填时等待所有未结束的后台任务，并带回尚未通知的结果；timeoutMs:0 只查状态。",
     parameters: {
       type: "object",
       properties: {
@@ -3291,7 +3430,10 @@ export const createHppSubagentExtension = (options = {}) => {
       }
       const targets = requestedIds.length > 0
         ? requestedTasks
-        : [...backgroundTasks.values()].filter((entry) => !isTerminalBackgroundStatus(entry.status));
+        : [...backgroundTasks.values()].filter((entry) => (
+          !isTerminalBackgroundStatus(entry.status)
+          || (!entry.delivered && !entry.notified)
+        ));
       const timeoutRaw = Number(params.timeoutMs);
       const timeout = Number.isFinite(timeoutRaw) ? Math.min(600_000, Math.max(0, timeoutRaw)) : 30_000;
       const deadline = Date.now() + timeout;
@@ -3300,7 +3442,10 @@ export const createHppSubagentExtension = (options = {}) => {
       }
       // 已被 wait 取走的结果不再触发完成通知，避免主 Agent 收到重复内容。
       for (const entry of targets) {
-        if (isTerminalBackgroundStatus(entry.status)) entry.delivered = true;
+        if (isTerminalBackgroundStatus(entry.status)) {
+          entry.delivered = true;
+          pendingAutoWakeEntries.delete(entry.id);
+        }
       }
       const results = targets.map(toBackgroundResult);
       const done = results.filter((result) => isTerminalBackgroundStatus(result.status)).length;
@@ -3567,9 +3712,9 @@ export const createHppSubagentExtension = (options = {}) => {
       void (async () => {
         try {
           const result = await entry.runRound({ task: message, model: chosenModel, signal: runSignal, onUpdate });
-          finalizeBackgroundEntry(entry, result);
+          finalizeBackgroundSafely(entry, result);
         } catch (error) {
-          finalizeBackgroundEntry(entry, {
+          finalizeBackgroundSafely(entry, {
             agent: entry.agent,
             task: message,
             exitCode: 1,
@@ -3620,6 +3765,10 @@ export const createHppSubagentExtension = (options = {}) => {
     for (const entry of active) {
       entry.delivered = true;
       entry.stopRequested = true;
+      // abort 在 Windows 上是同步 taskkill，多个任务串行时可能拖过宿主的
+      // dispose 预算。先把当前进度落盘：即使 worker 随后被强杀，恢复时
+      // 至少还有最后一轮的部分输出，而不是只剩一个 running 状态。
+      try { saveTask(entry); } catch { /* ignore */ }
       try { entry.controller?.abort(); } catch { /* ignore */ }
     }
     cancelPendingAutoWake({ deliver: false });
@@ -3648,17 +3797,25 @@ export const createHppSubagentExtension = (options = {}) => {
    * triggerTurn 送达。未确认的那批在超时后降级为 nextTurn。
    */
   extension.confirmHostTurn = (taskIds) => {
-    if (!state.pendingHostWake) return false;
+    if (state.pendingHostWakes.length === 0) return false;
     const ids = new Set((Array.isArray(taskIds) ? taskIds : []).map((value) => String(value || "")));
-    if (ids.size > 0 && !state.pendingHostWake.taskIds.some((id) => ids.has(id))) return false;
-    clearTimeout(state.pendingHostWake.timer);
-    const entries = state.pendingHostWake.entries;
-    state.pendingHostWake = null;
-    settleAutoWakeEntries(entries);
-    return true;
+    let confirmed = false;
+    for (const batch of [...state.pendingHostWakes]) {
+      if (ids.size > 0 && !batch.taskIds.some((id) => ids.has(id))) continue;
+      const index = state.pendingHostWakes.indexOf(batch);
+      if (index === -1) continue;
+      clearTimeout(batch.timer);
+      state.pendingHostWakes.splice(index, 1);
+      settleAutoWakeEntries(batch.entries);
+      confirmed = true;
+    }
+    return confirmed;
   };
   /** 进程即将退出时只能做同步动作；abort 会同步触发 taskkill / kill(-pid)。 */
-  extension.abortAll = () => { void stopAllTasks({ wait: false }); };
+  extension.abortAll = () => {
+    subagentProcessExiting = true;
+    void stopAllTasks({ wait: false });
+  };
   };
 
   return extension;

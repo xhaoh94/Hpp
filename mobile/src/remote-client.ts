@@ -110,6 +110,7 @@ export class RemoteClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelay = 1000;
   private shouldReconnect = true;
+  private connectGeneration = 0;
   private state: ConnectionState = "disconnected";
 
   constructor(public host: PairedHost) {}
@@ -138,8 +139,11 @@ export class RemoteClient {
     this.shouldReconnect = true;
     if (this.state === "connecting" || this.socket?.readyState === WebSocket.OPEN || this.socket?.readyState === WebSocket.CONNECTING) return;
     this.setState("connecting");
+    const generation = ++this.connectGeneration;
     const baseUrl = await resolveHostBaseUrl(this.host);
-    if (!this.shouldReconnect) return;
+    // 探测期间可能已经 disconnect 或重新发起了一次 connect：旧流程不得再
+    // 建一个并行的 socket，否则旧 socket 关闭时会把它当成当前连接重连。
+    if (!this.shouldReconnect || generation !== this.connectGeneration) return;
     if (!baseUrl) {
       this.setState("disconnected");
       this.scheduleReconnect();
@@ -152,7 +156,7 @@ export class RemoteClient {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         socket.close();
-      }, 5000);
+      }, 10_000);
       this.pending.set(requestId, {
         resolve: (value) => {
           const auth = value && typeof value === "object" ? value as Record<string, unknown> : {};
@@ -198,6 +202,7 @@ export class RemoteClient {
 
   disconnect() {
     this.shouldReconnect = false;
+    this.connectGeneration += 1;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.socket?.close(1000, "Client disconnected");

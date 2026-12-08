@@ -200,6 +200,14 @@ class FakeSession {
       if (typeof result?.systemPrompt === "string") systemPrompt = result.systemPrompt;
     }
     this.lastSystemPrompt = systemPrompt;
+    if (message.startsWith("slow-prompt")) {
+      this.listener?.({ type: "agent_start" });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      this.listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "slow done" }], stopReason: "stop" } });
+      this.listener?.({ type: "agent_end" });
+      this.listener?.({ type: "agent_settled" });
+      return;
+    }
     if (message.startsWith("system-prompt")) {
       this.listener?.({ type: "agent_start" });
       this.listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: systemPrompt }], stopReason: "stop" } });
@@ -1272,6 +1280,29 @@ describe("Pi SDK worker protocol", () => {
       (message) => message.type === "message_end" && JSON.parse(message.message.text).includes("codemode") === false,
     );
     expect(JSON.parse(afterOff.message.text)).not.toContain("codemode");
+  });
+
+  it("流式回合中拒绝热切换内置扩展，回合结束后恢复", async () => {
+    const worker = startWorker(runtimeRoot, agentDir);
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    await worker.waitFor((message) => message.type === "ready");
+
+    // slow-prompt 在 fake SDK 里会保持 400ms 的流式回合，用来验证
+    // session.reload() 不能在回合中执行（否则会留下半更新状态）。
+    worker.send({ id: "busy-prompt", type: "prompt", message: "slow-prompt", permissionMode: "full-access" });
+    await worker.waitFor((message) => message.type === "accepted" && message.id === "busy-prompt");
+
+    worker.send({ id: "busy-ext", type: "setBuiltinExtensions", config: { codemode: true }, force: true });
+    const busy = await worker.waitFor((message) => message.type === "error" && message.id === "busy-ext");
+    expect(String(busy.error)).toContain("SESSION_BUSY");
+
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "busy-prompt");
+    worker.send({ id: "after-ext", type: "setBuiltinExtensions", config: { codemode: true }, force: true });
+    const changed = await worker.waitFor(
+      (message) => message.type === "builtin_extensions_changed" && message.id === "after-ext",
+    );
+    expect(changed.config).toEqual({ codemode: true, tool_search: false, mcp: false });
   });
 
   it("keeps present_files after hot-toggling builtin extensions", async () => {

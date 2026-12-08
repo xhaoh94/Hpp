@@ -279,6 +279,8 @@ const pendingSubagentUIRequests = new Map();
 // 这里在 worker 侧排队，一次只把一个子 Agent 的请求暴露给宿主。
 const subagentUIRequestQueue = [];
 let activeSubagentUIRequestId = null;
+/** 宿主长期无应答时自动按「用户取消」处理，避免子 Agent 挂到任务超时。 */
+const SUBAGENT_UI_REQUEST_TIMEOUT_MS = Number(process.env.HPP_PI_SUBAGENT_UI_TIMEOUT_MS) || 30 * 60 * 1000;
 
 const sendNextSubagentUIRequest = () => {
   if (activeSubagentUIRequestId) return;
@@ -312,8 +314,17 @@ const requestSubagentUI = (request, context = {}) => {
     subagentStep: context.step,
   };
   return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (!pendingSubagentUIRequests.has(requestId)) return;
+      // 窗口被关掉、IPC 丢事件或用户长时间未处理：按取消回复子进程。
+      // 子 Agent 会把「需要人工批准」写进结果，不会无限期挂起。
+      resolveSubagentUIRequest(requestId, { cancelled: true, reason: "timeout" });
+    }, SUBAGENT_UI_REQUEST_TIMEOUT_MS);
     pendingSubagentUIRequests.set(requestId, {
-      resolve,
+      resolve: (response) => {
+        clearTimeout(timer);
+        resolve(response);
+      },
       childRequestId,
       ownerId: context.ownerId,
       request,
@@ -3028,6 +3039,12 @@ const handleCommand = async (command) => {
           send({ type: "builtin_extensions_changed", id: command.id, config: next });
           break;
         }
+        // session.reload() 在流式回合中会直接抛错，而 resourceLoader 已经
+        // 被替换了一半，会留下「工厂已换、runner 没换」的不一致状态。
+        // 真正需要 reload 时先拦住，让宿主提示用户等本轮结束。
+        if (activePromptId || agentRunActive) {
+          throw new Error("SESSION_BUSY: 请等当前回合结束后再切换内置扩展");
+        }
         await applyBuiltinExtensionConfig(next);
         send({ type: "builtin_extensions_changed", id: command.id, config: activeBuiltinExtensionConfig });
         break;
@@ -3088,12 +3105,16 @@ rl.on("close", () => {
 
 process.on("uncaughtException", (error) => {
   send({ type: "error", error: error?.message || String(error) });
+  // 崩溃退出也要把后台子 Agent 一起带走：exit handler 不保证能跑到，
+  // 这里先做一次同步回收。
+  try { activeHppSubagentExtension?.abortAll?.(); } catch { /* ignore */ }
   try { shellSessions.killAll(); } catch { /* ignore */ }
   process.exitCode = 1;
   setImmediate(() => process.exit(1));
 });
 process.on("unhandledRejection", (error) => {
   send({ type: "error", error: error?.message || String(error) });
+  try { activeHppSubagentExtension?.abortAll?.(); } catch { /* ignore */ }
   try { shellSessions.killAll(); } catch { /* ignore */ }
   process.exitCode = 1;
   setImmediate(() => process.exit(1));

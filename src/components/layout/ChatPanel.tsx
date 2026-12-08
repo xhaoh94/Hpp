@@ -1169,9 +1169,25 @@ const ChatMessageItem = memo(function ChatMessageItem({
 }: ChatMessageItemProps) {
   const openMessageProjectPath = useCallback(async (path: string) => {
     const resolvedPath = resolveProjectFilePath(path, projectPath || "");
-    const result = await window.electronAPI.statPath(resolvedPath);
-    if (!result.success || !result.attachment) return;
-    onOpenFile(resolvedPath, { preview: result.attachment.kind === "file" });
+    let targetPath = resolvedPath;
+    let result = await window.electronAPI.statPath(targetPath);
+    if (!result.success || !result.attachment) {
+      // 模型常漏掉一层目录：Tauri 的产物在 src-tauri/target，monorepo 在
+      // apps/xxx。精确路径失败后按后缀在项目树里兜底找一次，不要再把
+      // ENOENT 或“找不到文件”直接丢给用户。
+      const found = await window.electronAPI.findProjectFile(path, projectPath || "");
+      if (!found || found === resolvedPath) {
+        showFloatingToastMessage(result.error || `路径不存在：${resolvedPath}`);
+        return;
+      }
+      targetPath = found;
+      result = await window.electronAPI.statPath(targetPath);
+      if (!result.success || !result.attachment) {
+        showFloatingToastMessage(result.error || `路径不存在：${targetPath}`);
+        return;
+      }
+    }
+    onOpenFile(targetPath, { preview: result.attachment.kind === "file" });
   }, [onOpenFile, projectPath]);
 
   const handleMessageMarkdownLinkClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
@@ -1259,10 +1275,10 @@ const ChatMessageItem = memo(function ChatMessageItem({
   const processDiffs = collectProcessDiffs(msg.process);
   const visibleDiffs = !processRunning ? [...(msg.diffs || []), ...processDiffs] : [];
   const hasDiffs = visibleDiffs.length > 0;
-  // diff 面板只排除「完全没有变更证据」的条目。源码文件一旦被写入工具触碰，
-// 即使拿不到 patch 也要保留（UI 会提示无法生成差异），否则它既不在 diff
-// 面板、也不在产物（源码永不算产物），用户就彻底看不到这次改动。
-const substantiveDiffs = visibleDiffs.filter((diff) => (
+  // diff 面板只保留有真实变更证据的条目：有补丁、增删计数，或明确的新建/删除。
+  // 只有 changed 标记却没有任何差异的条目（内容与之前一致）会显示 +0 -0，
+  // 对用户没有价值，不再展示。
+  const substantiveDiffs = visibleDiffs.filter((diff) => (
   String(diff.patch || "").trim().length > 0
   || (diff.additions || 0) > 0
   || (diff.deletions || 0) > 0
@@ -3215,12 +3231,10 @@ export function ChatPanel({
       return;
     }
     // 聊天里的路径是模型写的文字，不保证真的存在（典型：只写了裸文件名，
-    // 实际文件不在项目根）。先确认存在再开预览，否则给带完整路径的提示，
-    // 而不是弹出一个空白预览窗。
+    // 实际文件不在项目根；或者构建产物被下一次构建清理掉了）。先确认存在
+    // 再开预览，否则给一条非阻塞提示，而不是弹一个空预览窗或阻塞弹窗。
     if (!(await window.electronAPI.fileExists(resolvedPath))) {
-      showAppAlert(
-        `找不到文件：${resolvedPath}\n\n聊天里的路径按项目根解析。如果这里只是文件名，需要 Agent 给出完整路径（如 logs/app.log 或绝对路径）。`,
-      );
+      showFloatingToastMessage(`找不到文件：${resolvedPath}（可能已被删除或重新生成）`);
       return;
     }
     setPreviewFile(resolvedPath);
@@ -3844,7 +3858,10 @@ export function ChatPanel({
     // 收尾型压缩期间没有回合会消费引导（按钮已隐藏，这里兼做兜底拦截）。
     if (!activeSessionSupportsGuidance || activeSessionCompactionBlocksGuidance) return;
     try {
-      await SessionCommandCoordinator.guideQueuedMessage(item.sessionId, item.id);
+      const result = await SessionCommandCoordinator.guideQueuedMessage(item.sessionId, item.id);
+      if (result && "deferred" in result && result.deferred) {
+        showFloatingToastMessage("当前回合刚结束，这条消息已排到下一回合发送");
+      }
     } catch (error) {
       showFloatingToastMessage(error instanceof Error ? error.message : String(error));
     }

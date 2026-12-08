@@ -2309,4 +2309,26 @@ describe("SessionCommandCoordinator", () => {
     expect(electronAPI.agentSetThinkingLevel).toHaveBeenCalledWith("medium", "session-one");
     expect(getSessionThinking("session-one")).toBe("medium");
   });
+
+  it("插话请求撞上回合收尾时把队列项放回 queued，而不是删除", async () => {
+    useProjectStore.setState({ agentStatuses: { "session-one": "running" } });
+    useChatStore.getState().upsertQueuedMessage({
+      id: "guidance-settled",
+      sessionId: "session-one",
+      displayContent: "另外设置的更换主题不需要占那么多位置",
+      sendContent: "另外设置的更换主题不需要占那么多位置",
+      createdAt: 2,
+      status: "queued",
+    });
+    // CodeBuddy 在 result 之后拒绝追加输入：此时插话应回队列等待新回合。
+    electronAPI.agentSendGuidance.mockResolvedValueOnce({ success: false, error: "SESSION_NOT_RUNNING" });
+
+    const result = await SessionCommandCoordinator.guideQueuedMessage("session-one", "guidance-settled");
+
+    expect(result).toMatchObject({ success: true, queued: true });
+    expect(useChatStore.getState().messageQueues["session-one"]).toEqual([
+      expect.objectContaining({ id: "guidance-settled", status: "queued" }),
+    ]);
+    expect(electronAPI.agentSendGuidance).toHaveBeenCalledTimes(1);
+  });
 });

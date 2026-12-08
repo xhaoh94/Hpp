@@ -38,6 +38,11 @@ export interface AgentSendOptions {
   permissionMode?: AgentPermissionMode;
   clientMessageId?: string;
   action?: AgentActionInvocation;
+  /**
+   * 当前会话的智能压缩阈值（百分比）。支持原生自动压缩的 CLI 适配器
+   * （如 CodeBuddy）用它把“长任务中途不触发 Hpp 压缩”的缺口补上。
+   */
+  contextCompactionThreshold?: number;
 }
 
 export interface AgentCompactionConfigResult {

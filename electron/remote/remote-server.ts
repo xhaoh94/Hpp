@@ -58,16 +58,29 @@ type PendingRendererCommand = {
   timer: ReturnType<typeof setTimeout>;
 };
 
-type AuthenticatedSocket = WebSocket & { deviceId?: string; authenticated?: boolean };
+type AuthenticatedSocket = WebSocket & {
+  deviceId?: string;
+  authenticated?: boolean;
+  /**
+   * 已经通过 session.get 拉取过历史、需要继续接收全量 replace 的会话。
+   * 新连接在拉取前不订阅任何会话，避免连接瞬间被一段大历史灌满发送队列。
+   */
+  hydratedSessions?: Set<string>;
+};
 
 const CONFIG_VERSION = 1 as const;
-const AUTH_TIMEOUT_MS = 5000;
+const AUTH_TIMEOUT_MS = 10000;
 const COMMAND_TIMEOUT_MS = 30_000;
 const SESSION_CREATE_TIMEOUT_MS = 60_000;
 const PAIRING_TTL_MS = 5 * 60_000;
 const PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
 const PAIR_RATE_LIMIT_MAX = 5;
-const MAX_REMOTE_SOCKET_BUFFERED_BYTES = 4 * 1024 * 1024;
+// 这是单个 socket 的待发送队列上限。它必须明显大于一次 session.get 的
+// 历史页（50 条）和渲染层快照里单个会话的数据量：ws 的 bufferedAmount
+// 在慢速组网链路上会短暂停在消息大小附近，阈值过低会在发出大页之后把
+// 紧随其后的普通广播误判成慢客户端并 terminate，客户端重连又触发快照，
+// 形成无限重连。真正卡死的连接仍会被这里踢掉。
+const MAX_REMOTE_SOCKET_BUFFERED_BYTES = 16 * 1024 * 1024;
 const IDEMPOTENCY_LIMIT = 500;
 
 const jsonHeaders = {
@@ -582,6 +595,7 @@ class RemoteAccessServer {
           clearTimeout(authTimer);
           socket.authenticated = true;
           socket.deviceId = device.id;
+          socket.hydratedSessions = new Set();
           device.lastConnectedAt = new Date().toISOString();
           void this.saveConfig();
           this.notifyRendererClientCount();
@@ -629,6 +643,9 @@ class RemoteAccessServer {
     }
     if (name === "session.get") {
       const sessionId = String(payload.sessionId);
+      // 客户端只要拉取过这个会话，后续全量 replace 才与它相关。
+      // 未拉取的新连接只收 catalog，由自己按需分页拉取历史。
+      socket.hydratedSessions?.add(sessionId);
       const messages = this.messages.get(sessionId) || [];
       const end = typeof payload.before === "number" ? Math.min(payload.before, messages.length) : messages.length;
       const limit = Math.min(Number(payload.limit) || REMOTE_HISTORY_PAGE_SIZE, REMOTE_HISTORY_PAGE_SIZE);
@@ -866,6 +883,7 @@ class RemoteAccessServer {
     // force a reconnect instead of allowing a remote client to retain every
     // streamed update indefinitely.
     if (socket.bufferedAmount > MAX_REMOTE_SOCKET_BUFFERED_BYTES) {
+      console.warn(`[Hpp] remote socket backlog ${Math.round(socket.bufferedAmount / 1024)}KB exceeds limit, reconnecting client`);
       this.sockets.delete(socket);
       socket.terminate();
       return;
@@ -879,6 +897,22 @@ class RemoteAccessServer {
   }
 
   private broadcast(name: RemoteEventName, payload: unknown, revision?: number) {
+    // 会话级事件只发给拉取过该会话的客户端。新连接和从未打开过的会话
+    // 不需要为这些事件预留网络缓冲；否则渲染层连接瞬间补发的全量历史
+    // 会在慢速组网链路上把 socket 埋进 16MB 队列。
+    const sessionId = payload && typeof payload === "object" && !Array.isArray(payload) &&
+      typeof (payload as Record<string, unknown>).sessionId === "string"
+      ? (payload as Record<string, unknown>).sessionId as string
+      : null;
+    const targets: AuthenticatedSocket[] = [];
+    for (const socket of this.sockets) {
+      if (!socket.authenticated) continue;
+      if (sessionId && !socket.hydratedSessions?.has(sessionId)) continue;
+      targets.push(socket);
+    }
+    // 没有接收者时不要序列化：快照可能携带几十 MB 历史，空转序列化会
+    // 阻塞主进程事件循环，反而拖慢正在进行的认证和请求。
+    if (targets.length === 0) return;
     const envelope: RemoteServerEnvelope = {
       version: REMOTE_PROTOCOL_VERSION,
       kind: "event",
@@ -888,9 +922,7 @@ class RemoteAccessServer {
       hostEpoch: this.hostEpoch,
     };
     const serialized = JSON.stringify(envelope);
-    for (const socket of this.sockets) {
-      if (socket.authenticated) this.sendToSocket(socket, serialized);
-    }
+    for (const socket of targets) this.sendToSocket(socket, serialized);
   }
 
   private async beginPairing(): Promise<RemotePairingOffer> {

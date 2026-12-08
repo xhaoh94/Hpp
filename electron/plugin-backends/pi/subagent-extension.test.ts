@@ -2386,6 +2386,253 @@ describe("Pi 后台子 Agent", () => {
     }
   }, 20_000);
 
+  it("reload 后旧后台任务完成时用新实例的 pi 投递结果", async () => {
+    const { root, tools, factory, sendMessage } = await createHarness(
+      "setTimeout(() => process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text:'reload late result'}], stopReason:'stop', model:'test/child'}})+'\\n'), 600);",
+      { subagentConfig: { enabled: true, autoWakeOnResult: false }, isSessionIdle: () => true },
+    );
+    try {
+      const started = await toolByName(tools, "subagent").execute(
+        "call-reload-deliver",
+        { agent: "scout", task: "reload 后完成", background: true },
+        new AbortController().signal,
+        undefined,
+        { cwd: root, hasUI: false },
+      );
+      expect(started.details.results[0].id).toBeTruthy();
+
+      // 模拟 session.reload()：同一个扩展函数对象换一个新 pi 实例。
+      // 旧闭包的 finalize 仍会执行，但发送必须走新实例，否则旧 runner
+      // 已 invalidate，结果会卡在重试链里。
+      const newSendMessage = vi.fn();
+      factory({ registerTool: () => {}, sendMessage: newSendMessage });
+
+      await vi.waitFor(() => expect(newSendMessage).toHaveBeenCalledTimes(1), { timeout: 8000 });
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(newSendMessage.mock.calls[0]?.[0]).toMatchObject({ customType: "hpp-subagent-result" });
+      expect(newSendMessage.mock.calls[0]?.[1]).toEqual({ deliverAs: "nextTurn" });
+    } finally {
+      await factory.stopAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("reload 后旧投递重试也走新实例的 pi", async () => {
+    const { root, tools, factory, sendMessage } = await createHarness(
+      "setTimeout(() => process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text:'retry after reload'}], stopReason:'stop', model:'test/child'}})+'\\n'), 150);",
+      { subagentConfig: { enabled: true, autoWakeOnResult: false }, isSessionIdle: () => true },
+    );
+    try {
+      // 任务完成时先让旧通道失败，结果进入 requeue（2 秒后重试）。
+      sendMessage.mockImplementation(() => { throw new Error("Extension runtime is stale"); });
+      await toolByName(tools, "subagent").execute(
+        "call-reload-retry",
+        { agent: "scout", task: "reload 重试", background: true },
+        new AbortController().signal,
+        undefined,
+        { cwd: root, hasUI: false },
+      );
+      // 等旧通道真的失败一次并进入 requeue，再模拟 reload；否则任务可能
+      // 在 reload 之后才完成，测不到「重试 timer 换通道」这条路径。
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1), { timeout: 5000 });
+
+      // 重试窗口内 reload：2 秒后的 timer 必须用新 pi，而不是旧闭包的旧实例。
+      const newSendMessage = vi.fn();
+      factory({ registerTool: () => {}, sendMessage: newSendMessage });
+
+      await vi.waitFor(() => expect(newSendMessage).toHaveBeenCalledTimes(1), { timeout: 8000 });
+    } finally {
+      await factory.stopAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("上游断流重试耗尽后状态是 error，不是 interrupted", async () => {
+    const source = [
+      "process.stdin.setEncoding('utf8');",
+      "let buffer = '';",
+      "process.stdin.on('data', (chunk) => {",
+      "  buffer += chunk;",
+      "  const lines = buffer.split(/\\r?\\n/); buffer = lines.pop() || '';",
+      "  for (const line of lines) {",
+      "    if (!line.trim()) continue;",
+      "    let command; try { command = JSON.parse(line); } catch { continue; }",
+      "    if (command.type === 'prompt') {",
+      "      process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[], stopReason:'aborted', errorMessage:'Request aborted', model:'test/child'}})+'\\n');",
+      "      process.stdout.write(JSON.stringify({type:'agent_settled', aborted:true})+'\\n');",
+      "    }",
+      "  }",
+      "});",
+      "process.stdin.on('end', () => process.exit(0));",
+    ].join("\n");
+    const { root, tools, factory } = await createHarness(source, {
+      subagentConfig: { enabled: true },
+      requestUI: vi.fn(),
+      retryDelaysMs: [1],
+    });
+    try {
+      const started = await toolByName(tools, "subagent").execute(
+        "call-upstream-abort",
+        { agent: "scout", task: "上游断流", background: true },
+        new AbortController().signal,
+        undefined,
+        { cwd: root, hasUI: false },
+      );
+      const taskId = started.details.results[0].id;
+      const waited = await toolByName(tools, "subagent_wait").execute(
+        "wait-upstream-abort", { ids: [taskId], timeoutMs: 8000 },
+        new AbortController().signal, undefined, { cwd: root, hasUI: false },
+      );
+      // controller 没有被用户/宿主 abort，Request aborted 是上游断流；
+      // 重试耗尽后必须保留 error 语义，不能显示成「已中断」。
+      expect(waited.details.results[0]).toMatchObject({ status: "error", stopReason: "error" });
+    } finally {
+      await factory.stopAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("子进程启动失败时保留 spawn 错误原因", async () => {
+    const root = await mkdtemp(join(tmpdir(), "hpp-pi-subagent-spawn-error-"));
+    const cliDir = join(root, "node_modules", "@earendil-works", "pi-coding-agent", "dist");
+    await mkdir(cliDir, { recursive: true });
+    await writeFile(join(cliDir, "cli.js"), "", "utf8");
+    const factory = createHppSubagentExtension({
+      packageRoot: root,
+      agentDir: join(root, "agent"),
+      subagentDataDir: join(root, "subs"),
+      nodePath: join(root, "missing-node"),
+    });
+    const tools: Array<Record<string, any>> = [];
+    factory({ registerTool: (tool: Record<string, any>) => tools.push(tool), sendMessage: vi.fn() });
+    try {
+      const result = await toolByName(tools, "subagent").execute(
+        "call-spawn-error",
+        { agent: "scout", task: "启动失败" },
+        new AbortController().signal,
+        undefined,
+        { cwd: root, hasUI: false },
+      );
+      expect(result.isError).toBe(true);
+      expect(String(result.content[0].text)).toMatch(/ENOENT|not found|找不到|no such file/i);
+    } finally {
+      await factory.stopAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("subagent_wait 不传 ids 时会带回已完成但未通知的任务", async () => {
+    const { root, tools, factory, sendMessage } = await createHarness(
+      "setTimeout(() => process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text:'done but not notified'}], stopReason:'stop', model:'test/child'}})+'\\n'), 100);",
+      { subagentConfig: { enabled: true, autoWakeOnResult: false }, isSessionIdle: () => true },
+    );
+    sendMessage.mockImplementation(() => { throw new Error("stale"); });
+    try {
+      const started = await toolByName(tools, "subagent").execute(
+        "call-undelivered",
+        { agent: "scout", task: "未投递", background: true },
+        new AbortController().signal,
+        undefined,
+        { cwd: root, hasUI: false },
+      );
+      const taskId = started.details.results[0].id;
+      await vi.waitFor(() => {
+        expect(factory.listTasks().find((entry: { id: string }) => entry.id === taskId))
+          .toMatchObject({ status: "completed" });
+      }, { timeout: 5000 });
+
+      const waited = await toolByName(tools, "subagent_wait").execute(
+        "wait-undelivered", { timeoutMs: 0 },
+        new AbortController().signal, undefined, { cwd: root, hasUI: false },
+      );
+      expect(waited.details.results.map((item: { id: string }) => item.id)).toContain(taskId);
+      expect(waited.details.results[0].status).toBe("completed");
+
+      // 取走之后第二次默认 wait 不再重复带上它。
+      const second = await toolByName(tools, "subagent_wait").execute(
+        "wait-undelivered-again", { timeoutMs: 0 },
+        new AbortController().signal, undefined, { cwd: root, hasUI: false },
+      );
+      expect(second.details.results.map((item: { id: string }) => item.id)).not.toContain(taskId);
+    } finally {
+      await factory.stopAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("取消等待回执的批次时会把结果补送出去", async () => {
+    const { root, tools, factory, sendMessage } = await createHarness(
+      "setTimeout(() => process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text:'waiting for host'}], stopReason:'stop', model:'test/child'}})+'\\n'), 100);",
+      {
+        subagentConfig: { enabled: true, autoWakeDebounceMs: 500 },
+        isSessionIdle: () => true,
+        canAutoWake: () => true,
+        hostWakeConfirmTimeoutMs: 5000,
+      },
+    );
+    try {
+      await toolByName(tools, "subagent").execute(
+        "call-cancel-waiting",
+        { agent: "scout", task: "等待回执", background: true },
+        new AbortController().signal,
+        undefined,
+        { cwd: root, hasUI: false },
+      );
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      expect(sendMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: true });
+
+      // 正在等回执的批次已从合并队列摘除；取消时必须显式取出来补送，
+      // 否则用户一发新消息，这批结果就永久丢了。
+      factory.cancelPendingAutoWake();
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      expect(sendMessage.mock.calls[1]?.[1]).toEqual({ deliverAs: "nextTurn" });
+    } finally {
+      await factory.stopAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("两批自动唤醒回执互不覆盖", async () => {
+    const source = [
+      "const task = process.argv[process.argv.length - 1] || '';",
+      "const delay = task.includes('第一批') ? 100 : 900;",
+      "setTimeout(() => {",
+      "  process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text: task}], stopReason:'stop', model:'test/child'}})+'\\n');",
+      "}, delay);",
+    ].join("\n");
+    const { root, tools, factory, sendMessage } = await createHarness(source, {
+      subagentConfig: { enabled: true, autoWakeDebounceMs: 500 },
+      isSessionIdle: () => true,
+      canAutoWake: () => true,
+      hostWakeConfirmTimeoutMs: 5000,
+    });
+    try {
+      const started = await toolByName(tools, "subagent").execute(
+        "call-two-wakes",
+        {
+          background: true,
+          tasks: [
+            { agent: "scout", task: "第一批" },
+            { agent: "scout", task: "第二批" },
+          ],
+        },
+        new AbortController().signal,
+        undefined,
+        { cwd: root, hasUI: false },
+      );
+      const [firstId, secondId] = started.details.results.map((item: { id: string }) => item.id);
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2), { timeout: 8000 });
+      expect(sendMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: true });
+      expect(sendMessage.mock.calls[1]?.[1]).toEqual({ triggerTurn: true });
+      // 两批各自持有回执计时器：第一批不能因为第二批到来而失去确认入口。
+      expect(factory.confirmHostTurn([firstId])).toBe(true);
+      expect(factory.confirmHostTurn([secondId])).toBe(true);
+    } finally {
+      await factory.stopAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("reload 后旧后台任务仍在任务表里，可以被停止", async () => {
     const { root, tools, factory } = await createHarness(
       "setTimeout(() => process.stdout.write(JSON.stringify({type:'message_end', message:{role:'assistant', content:[{type:'text', text:'late'}], stopReason:'stop'}})+'\\n'), 5000);",
@@ -2573,8 +2820,9 @@ describe("Pi 后台子 Agent", () => {
       maxConcurrency: 8,
       autoWakeDebounceMs: 500,
       maxAutoWakeTurns: 1,
-      backgroundTimeoutMs: 60_000,
+      backgroundTimeoutMs: 1,
     });
+    expect(normalizeHppSubagentConfig({ backgroundTimeoutMs: 0 }).backgroundTimeoutMs).toBe(0);
   });
 });
 

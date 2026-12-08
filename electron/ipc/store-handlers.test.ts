@@ -196,6 +196,54 @@ describe("store handlers", () => {
     }
   });
 
+  it("searches message content from the lightweight index and keeps it in sync", async () => {
+    const save = electronState.handlers.get("store:saveSessionMessages")!;
+    const search = electronState.handlers.get("store:searchSessionMessages")!;
+
+    await save({}, "alpha", { replace: true, upserts: [
+      { message: { id: "a1", role: "user", content: "帮我检查连接池配置", timestamp: 10 }, sequence: 0 },
+      // 大字段不进搜索索引，避免每次输入都扫完整 payload。
+      { message: { id: "a2", role: "assistant", content: "工具输出", timestamp: 11, toolCalls: { blob: "x".repeat(100_000) } }, sequence: 1 },
+    ] });
+    await save({}, "beta", { replace: true, upserts: [
+      { message: { id: "b1", role: "user", content: "连接池在另一个会话", timestamp: 20 }, sequence: 0 },
+    ] });
+
+    const all = search({}, "连接池", 10) as { hits: Array<{ sessionId: string; messageId: string }> };
+    expect(new Set(all.hits.map((hit) => hit.messageId))).toEqual(new Set(["a1", "b1"]));
+
+    const scoped = search({}, "连接池", 10, ["alpha"]) as { hits: Array<{ sessionId: string; messageId: string; role: string; timestamp: number }> };
+    expect(scoped.hits).toEqual([{ sessionId: "alpha", messageId: "a1", role: "user", timestamp: 10, sequence: 0, snippet: "帮我检查连接池配置" }]);
+
+    // 正文更新后索引同步；改成不匹配的内容就不该再被搜到。
+    await save({}, "alpha", { upserts: [{ message: { id: "a1", role: "user", content: "改成别的", timestamp: 10 }, sequence: 0 }] });
+    const afterUpdate = search({}, "连接池", 10, ["alpha"]) as { hits: unknown[] };
+    expect(afterUpdate.hits).toEqual([]);
+
+    // 删除消息时索引行一并删除。
+    await save({}, "beta", { deletedIds: ["b1"] });
+    const afterDelete = search({}, "连接池", 10, ["beta"]) as { hits: unknown[] };
+    expect(afterDelete.hits).toEqual([]);
+  });
+
+  it("backfills the search index for an existing database without one", async () => {
+    const save = electronState.handlers.get("store:saveSessionMessages")!;
+    const search = electronState.handlers.get("store:searchSessionMessages")!;
+    await save({}, "legacy-index", { replace: true, upserts: [
+      { message: { id: "legacy-index-1", role: "user", content: "历史数据里的连接池", timestamp: 5 }, sequence: 0 },
+    ] });
+    closeStoreDatabases();
+
+    // 模拟升级前的库：rows 还在，search 表刚建出来且为空。
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(tempRoot, "hpp-data", "session-messages.sqlite"));
+    db.exec("DELETE FROM session_message_search");
+    db.close();
+
+    const result = search({}, "连接池", 10, ["legacy-index"]) as { hits: Array<{ messageId: string; timestamp: number }> };
+    expect(result.hits).toEqual([{ sessionId: "legacy-index", messageId: "legacy-index-1", sequence: 0, role: "user", timestamp: 5, snippet: "历史数据里的连接池" }]);
+  });
+
   it("removes orphaned per-session data using the current catalog", async () => {
     const save = electronState.handlers.get("store:save")!;
     const saveMessages = electronState.handlers.get("store:saveSessionMessages")!;

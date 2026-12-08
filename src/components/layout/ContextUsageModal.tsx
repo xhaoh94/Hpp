@@ -244,14 +244,13 @@ export function ContextUsageModal({
   }));
   const breakdownTotal = segments.reduce((sum, segment) => sum + segment.tokens, 0);
 
-  // 阈值由主进程统一判定：所有 Agent 都用各自已有的 compact() 接口，
-  // 不用改各家 CLI 配置，也不需要重开会话。判定只在回合结束时发生，
-  // 所以拖动阈值本身不会触发压缩，要等下一次对话结束。
-  // 提示统一成一行「上限 + 换算后的 token」：其它信息交给滑块位置和 tooltip。
+  // 阈值由主进程统一判定，绝大多数 Agent 只在回合结束时触发；CodeBuddy
+  // 会额外把同一阈值下发给 CLI，让长任务在运行中也能按这个水位提前压缩。
+  // 提示统一成一行「触发点 + 换算后的 token」：其它信息交给滑块位置和 tooltip。
   const thresholdTokens = contextWindow ? Math.round(contextWindow * threshold / 100) : undefined;
   const thresholdHint = thresholdTokens
-    ? `上下文上限 · 约 ${formatContextTokenAmount(thresholdTokens)}`
-    : "上下文上限";
+    ? `压缩触发点 · 约 ${formatContextTokenAmount(thresholdTokens)}`
+    : "压缩触发点";
 
   return (
     <div className="context-usage-overlay" onMouseDown={onClose}>

@@ -56,6 +56,8 @@ interface AgentSendOptions {
   hostSystemPrompt?: string;
   clientMessageId?: string;
   action?: { kind: string; name: string };
+  /** Hpp 侧当前会话的压缩阈值（百分比），用于给 CLI 注入自动压缩水位。 */
+  contextCompactionThreshold?: number;
 }
 
 interface AgentInitOptions {
@@ -82,6 +84,27 @@ const CLI_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as cons
 const HPP_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 /** 压缩超时：比手动 IPC 的 180s 略早，避免两边同时收尾。 */
 const COMPACT_TIMEOUT_MS = 175_000;
+/**
+ * CodeBuddy CLI 默认到 92% 才自动压缩；到这个水位时如果是 blocking
+ * 压缩（input + max_tokens 会超窗），CLI 会抛 CompactionAbortError 直接
+ * 中止当前 run。默认提前到 85% 让它走非阻塞的后台压缩，减少长任务被
+ * 硬中断的概率。用户显式设置同名环境变量时不覆盖。
+ */
+const DEFAULT_AUTOCOMPACT_PCT = "85";
+
+/**
+ * 把 Hpp 的会话压缩阈值翻译成 CLI 的自动压缩百分比。
+ *
+ * Hpp 的控制器只在回合结束时才能压缩，长任务（几小时的工具循环）根本
+ * 不会出现回合边界；把用户的 40% 真正下发给 CLI 后，它在模型请求前
+ * 就能按同一水位做非阻塞压缩。
+ */
+export function resolveCodebuddyAutocompactPercent(configured?: number | null): string {
+  if (typeof configured !== "number" || !Number.isFinite(configured) || configured >= 100) {
+    return DEFAULT_AUTOCOMPACT_PCT;
+  }
+  return String(Math.round(Math.min(95, Math.max(10, configured))));
+}
 /**
  * 这些变量代表「当前渠道的认证信息」。登录型渠道不能继承父进程里的同名变量，
  * 否则用户在系统环境里设过 token 时，所有账号都会被它覆盖。
@@ -237,6 +260,8 @@ export class CodebuddyAgent {
   /** 已写入 stdin、还没拿到对应 result 的引导条数。 */
   private pendingGuidance = 0;
   private guidanceTimeout: ReturnType<typeof setTimeout> | null = null;
+  /** result 后的延迟关闭窗口；竞态期间写入的引导会取消它。 */
+  private pendingCloseTimer: ReturnType<typeof setTimeout> | null = null;
   /** Plan 模式下 TaskCreate/TaskUpdate 构建的步骤（CLI 自己规划，Hpp 负责展示）。 */
   private planSteps: AgentProcessStep[] = [];
   private taskToolIds = new Map<string, string>();
@@ -250,6 +275,18 @@ export class CodebuddyAgent {
   /** 本轮是否在 Plan 模式（ExitPlanMode 后要主动收尾）。 */
   private planModeActive = false;
   private stderrTail = "";
+  /** stdout 里非 JSON 的诊断输出（如网络握手失败日志），提前退出时作为报错依据。 */
+  private stdoutTail = "";
+  /** 本回合的用户输入，blocking 自动压缩中断后用它重建续跑回合。 */
+  private lastTurnOptions: AgentSendOptions | null = null;
+  /** Hpp 侧当前会话的压缩阈值（百分比），用来给 CLI 注入自动压缩水位。 */
+  private compactionThresholdPercent: number | null = null;
+  /** 本回合里 CodeBuddy 自己触发过自动压缩（chat 分支的 compact_boundary）。 */
+  private autoCompactedDuringTurn = false;
+  /** 压缩中断后待自动续跑；由 finishTurn 消费。 */
+  private resumePendingAfterCompaction = false;
+  /** 同一个用户回合最多自动续跑一次，避免压缩死循环。 */
+  private compactionResumeAttempts = 0;
   private compactId: string | null = null;
   private compactBoundarySeen = false;
   private compactError: string | null = null;
@@ -312,6 +349,14 @@ export class CodebuddyAgent {
 
     const revision = ++this.turnRevision;
     this.resetTurnState();
+    // 用户新消息：压缩续跑预算重新计算。
+    this.lastTurnOptions = { ...(options || {}) };
+    this.compactionThresholdPercent = typeof options?.contextCompactionThreshold === "number"
+      ? options.contextCompactionThreshold
+      : null;
+    this.compactionResumeAttempts = 0;
+    this.autoCompactedDuringTurn = false;
+    this.resumePendingAfterCompaction = false;
     this.planModeActive = !!options?.planModeEnabled;
     this.turnActive = true;
     // 渠道切换发生在会话重载时，而重载可能早于 activeProviderId 落盘；每轮
@@ -448,6 +493,7 @@ export class CodebuddyAgent {
 
   async abort(): Promise<void> {
     const revision = this.turnRevision;
+    this.clearPendingClose();
     this.killProcess();
     if (revision !== this.turnRevision) return;
     if (this.turnKind === "compact") {
@@ -515,6 +561,7 @@ export class CodebuddyAgent {
 
   async dispose(): Promise<void> {
     this.eventBuffer.flush();
+    this.clearPendingClose();
     this.killProcess();
     if (this.turnKind === "compact") {
       // 会话关闭时也要唤醒等待方，否则 compact() 会挂到看门狗超时。
@@ -549,6 +596,8 @@ export class CodebuddyAgent {
     this.taskToolIds.clear();
     this.planModeActive = false;
     this.stderrTail = "";
+    this.stdoutTail = "";
+    this.clearPendingClose();
     this.toolNames.clear();
     this.startedTools.clear();
     this.finishedTools.clear();
@@ -580,6 +629,9 @@ export class CodebuddyAgent {
     }
     const providerEnv = this.buildProviderEnv();
     Object.assign(env, invocation.env, providerEnv, this.accountHomeEnv());
+    if (!env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE) {
+      env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE = resolveCodebuddyAutocompactPercent(this.compactionThresholdPercent);
+    }
     // 登录型渠道不能继承父进程的 token：否则环境里设过一个 token，
     // 所有账号都会用它，切渠道/多账号隔离就失效了。
     for (const key of PROVIDER_ENV_KEYS) {
@@ -600,7 +652,15 @@ export class CodebuddyAgent {
     this.proc = proc;
 
     const lines = createInterface({ input: proc.stdout! });
-    lines.on("line", (line) => this.handleLine(line, revision));
+    lines.on("line", (line) => {
+      // stream-json 之外的行是 CLI 自己的诊断输出（典型是网络握手失败）。
+      // handleLine 只消费 JSON，以前这些行被直接丢掉，导致“提前退出”只剩
+      // 一个退出码；这里保留尾部，供 handleClose 展示原因。
+      if (line.trim() && !line.trim().startsWith("{")) {
+        this.stdoutTail = truncateTail(`${this.stdoutTail}${line}\n`, 8_000);
+      }
+      this.handleLine(line, revision);
+    });
     proc.stdout?.on("error", () => undefined);
     proc.stderr?.on("error", () => undefined);
     proc.stderr?.on("data", (chunk: Buffer) => {
@@ -635,6 +695,7 @@ export class CodebuddyAgent {
     this.turnActive = false;
     this.turnKind = "chat";
     this.proc = null;
+    this.clearPendingClose();
     const id = this.compactId;
     this.compactId = null;
     if (!ok) {
@@ -897,6 +958,9 @@ export class CodebuddyAgent {
       return;
     }
     const id = optionalString(event.uuid) || `codebuddy-compact-${Date.now()}`;
+    // chat 分支的 boundary 是 CLI 主动压缩（自动/紧急压缩）发出的。
+    // 如果随后没有正常 result，就是 blocking 压缩把当前 run 中止了。
+    this.autoCompactedDuringTurn = true;
     this.emit({ type: "context_compaction", id, phase: "completed" });
   }
 
@@ -1304,6 +1368,15 @@ export class CodebuddyAgent {
         || truncateTail(this.stderrTail.trim(), 4_000)
         || "CodeBuddy 请求失败",
       );
+      this.pendingGuidance = 0;
+      this.resultSeen = true;
+      // CodeBuddy 的 blocking 自动压缩会用 CompactionAbortError 结束当前
+      // run。这不是任务失败：压缩已完成，重发一次“继续”就能接着跑。
+      if (this.autoCompactedDuringTurn && this.isCompactionAbortOutput(detail)) {
+        this.requestCompactionResume(revision);
+        this.closeStdin();
+        return;
+      }
       this.emit({
         type: "process_event",
         entryType: "error",
@@ -1312,12 +1385,12 @@ export class CodebuddyAgent {
         detail,
         state: "error",
       });
-      this.pendingGuidance = 0;
-      this.resultSeen = true;
       this.closeStdin();
       return;
     }
     this.resultSeen = true;
+    // 压缩后 CLI 正常给了 result：说明它自己接上了，不需要再续跑。
+    this.autoCompactedDuringTurn = false;
     if (this.pendingGuidance > 0) {
       // 这条 result 属于引导追加之前的回合：收掉当前气泡，但保持进程和 stdin 打开，
       // 追加的消息会产生新的 assistant + result，由那一条 result 负责收尾。
@@ -1341,7 +1414,29 @@ export class CodebuddyAgent {
       this.contextReported = false;
       return;
     }
-    this.closeStdin();
+    this.scheduleCloseStdin(revision);
+  }
+
+  /**
+   * 不把 stdin.end() 打在 result 到达的同一个 tick：用户点“插话”跟本轮
+   * result 经常在几毫秒内前后脚到达，立即 end 会把刚写入的 guidance 截断，
+   * CLI 把连接当成 prematurely closed 后直接 abort 退出。留一个短窗口，
+   * 期间真有机引导写入就由 sendGuidance 取消关闭。
+   */
+  private scheduleCloseStdin(revision: number): void {
+    this.clearPendingClose();
+    this.pendingCloseTimer = setTimeout(() => {
+      this.pendingCloseTimer = null;
+      if (revision !== this.turnRevision || this.pendingGuidance > 0) return;
+      this.closeStdin();
+    }, 150);
+    this.pendingCloseTimer.unref?.();
+  }
+
+  private clearPendingClose(): void {
+    if (!this.pendingCloseTimer) return;
+    clearTimeout(this.pendingCloseTimer);
+    this.pendingCloseTimer = null;
   }
 
   private closeStdin(): void {
@@ -1371,7 +1466,14 @@ export class CodebuddyAgent {
     images?: AgentImagePayload,
     _options?: AgentSendOptions,
   ): Promise<{ guidanceId: string }> {
+    // result 已经到达且没有后台任务等待收尾：模型不再接受本回合的追加输入。
+    // 此时写入的 guidance 会被 closeStdin 截断，CLI 侧报 "connection closed
+    // prematurely" 并直接退出。让渲染层把这条消息放回队列、用新回合发送。
+    // 后台任务还在跑时进程会继续存活并自动拉起后续回合，仍允许插话。
     if (this.turnKind !== "chat" || !this.turnActive || !this.proc) {
+      throw new Error("SESSION_NOT_RUNNING");
+    }
+    if (this.resultSeen && !this.hasRunningBackgroundSubagents()) {
       throw new Error("SESSION_NOT_RUNNING");
     }
     const stdin = this.proc.stdin;
@@ -1385,6 +1487,10 @@ export class CodebuddyAgent {
       throw new Error(`写入引导消息失败：${error instanceof Error ? error.message : String(error)}`);
     }
     this.pendingGuidance += 1;
+    // 引导已经进来了：取消 result 后挂起的关闭，否则 CLI 会先看到 EOF。
+    // 后台子任务结束后的 2s 收尾也要取消，新消息会让进程继续工作。
+    this.clearPendingClose();
+    this.clearBackgroundSettleTimer();
     // 告诉渲染层这条引导已经交付给 CLI，否则队列项会一直停在“等待插入”，
     // 要等 GUIDANCE_CONFIRM_TIMEOUT_MS 兜底才确认（本机已经能复现这种卡顿）。
     this.emit({ type: "guidance_response_started" });
@@ -1441,25 +1547,118 @@ export class CodebuddyAgent {
       if (this.compactBoundarySeen) {
         this.settleCompaction(revision, true);
       } else {
-        const detail = truncateTail(this.stderrTail.trim(), 4_000)
-          || `CodeBuddy CLI 进程退出（code=${code ?? "?"}）`;
-        this.settleCompaction(revision, false, detail);
+        this.settleCompaction(revision, false, this.describeEarlyExit(code).detail);
       }
       return;
     }
     if (!this.resultSeen) {
-      const detail = truncateTail(this.stderrTail.trim(), 4_000)
-        || `CodeBuddy CLI 进程退出（code=${code ?? "?"}）`;
+      if (this.autoCompactedDuringTurn) {
+        // 压缩把 run 中止后 CLI 直接退出：同样走续跑，而不是弹“提前退出”。
+        this.requestCompactionResume(revision);
+      } else {
+        const earlyExit = this.describeEarlyExit(code);
+        this.emit({
+          type: "process_event",
+          entryType: "error",
+          kind: "error",
+          title: earlyExit.title,
+          detail: earlyExit.detail,
+          state: "error",
+        });
+      }
+    }
+    this.finishTurn(revision);
+  }
+
+  private isCompactionAbortOutput(value: string): boolean {
+    return /compaction|compactionabort|context compaction|上下文压缩/i.test(value)
+      || value === "CodeBuddy 请求失败";
+  }
+
+  /**
+   * blocking 自动压缩会中止当前 run。标记续跑，等进程收尾后自动发一条
+   * “继续”把任务接上；同一用户回合最多续一次，避免压缩死循环。
+   */
+  private requestCompactionResume(revision: number): void {
+    if (revision !== this.turnRevision) return;
+    if (this.compactionResumeAttempts >= 1) {
       this.emit({
         type: "process_event",
         entryType: "error",
         kind: "error",
-        title: "CodeBuddy CLI 提前退出",
-        detail,
+        title: "上下文压缩后任务仍未继续",
+        detail: "CodeBuddy 连续因上下文压缩中断。请发送一条“继续”或新消息重试。",
         state: "error",
       });
+      return;
     }
-    this.finishTurn(revision);
+    this.compactionResumeAttempts += 1;
+    this.resumePendingAfterCompaction = true;
+    this.emit({
+      type: "process_event",
+      entryType: "info",
+      kind: "info",
+      title: "上下文已压缩，正在自动继续",
+      detail: "CodeBuddy 在模型请求前触发了上下文压缩并中止了当前回合；Hpp 会在压缩后的上下文上继续原任务。",
+      state: "completed",
+    });
+  }
+
+  /** 压缩完成后接着跑：不重发原消息，只给模型一条明确的“从中断处继续”。 */
+  private resumeAfterCompaction(): void {
+    if (this.turnActive || this.turnKind !== "chat") return;
+    const cli = this.resolveCli();
+    if (!cli) return;
+    const options: AgentSendOptions = { ...(this.lastTurnOptions || {}) };
+    const revision = ++this.turnRevision;
+    this.resetTurnState();
+    this.autoCompactedDuringTurn = false;
+    this.planModeActive = !!options.planModeEnabled;
+    this.turnActive = true;
+    this.emit({ type: "stream_start", role: "assistant" });
+    const prompt = "上一次任务因上下文压缩被中断。请从中断处继续完成原任务：先检查现有文件和当前进度，不要重复已经完成的步骤。";
+    const started = this.spawnTurn(
+      cli,
+      this.buildArgs(options, false, canPassComplexArgs(cli)),
+      buildStreamJsonUserMessage(prompt, []),
+      revision,
+      true,
+    );
+    if (!started.ok) this.failTurn(revision, started.error);
+  }
+
+  /**
+   * 进程在 result 之前退出时的原因文案。
+   *
+   * stdout 里可能混着 Agent 工具的正常输出（例如 bash 打印的 handshake
+   * 日志），不能拿它做网络故障判断；只有 CLI 自己写到 stderr 的内容才
+   * 用于分类。stdout 尾部仅作为排查线索附在后面。
+   */
+  private describeEarlyExit(code: number | null): { title: string; detail: string } {
+    const stderr = this.stderrTail.trim().replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+    const stdout = this.stdoutTail.trim().replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+    const combined = truncateTail([stderr, stdout].filter(Boolean).join("\n"), 4_000);
+    const exit = `CodeBuddy CLI 进程退出（code=${code ?? "?"}）`;
+    if (!combined) {
+      return {
+        title: "CodeBuddy CLI 提前退出",
+        detail: `${exit}，且没有输出错误信息。请检查网络连接或 CLI 登录状态。`,
+      };
+    }
+    const errorText = stderr.toLowerCase();
+    if (/handshake|tls|ssl|certificate|econnrefused|econnreset|etimedout|eai_again|socket hang up|proxy/.test(errorText)) {
+      return {
+        title: "CodeBuddy CLI 无法连接服务",
+        detail: `${combined}\n\n这通常是 CLI 到 CodeBuddy 服务的 TLS/网络握手失败。请检查代理、VPN、系统时间和公司网络证书；使用自定义网关时确认 Base URL 可访问。`,
+      };
+    }
+    if (/401|403|unauthorized|invalid.*(?:token|api key)|authentication/.test(errorText)) {
+      return {
+        title: "CodeBuddy CLI 认证失败",
+        detail: `${combined}\n\n请在设置里重新登录该 CodeBuddy 渠道，或更新渠道 Token。`,
+      };
+    }
+    return { title: "CodeBuddy CLI 提前退出", detail: combined };
   }
 
   private failTurn(revision: number, detail: string): void {
@@ -1481,6 +1680,7 @@ export class CodebuddyAgent {
 
   private finishTurn(revision: number): void {
     if (revision !== this.turnRevision) return;
+    this.clearPendingClose();
     this.turnRevision += 1;
     this.turnActive = false;
     this.proc = null;
@@ -1488,6 +1688,11 @@ export class CodebuddyAgent {
     this.clearGuidanceTimeout();
     this.emit({ type: "stream_end" });
     this.emit({ type: "agent_end" });
+    if (!this.resumePendingAfterCompaction) return;
+    this.resumePendingAfterCompaction = false;
+    // 必须同步接上：agent_end 会让宿主的自动压缩控制器尝试 compact()，
+    // 延迟到下一个 tick 时 turnActive 已经被压缩回合占走，续跑会被跳过。
+    this.resumeAfterCompaction();
   }
 
   private killProcess(): void {

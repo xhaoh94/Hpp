@@ -789,6 +789,19 @@ export class AgentManager {
   }
 
   /**
+   * 当前会话的压缩阈值（百分比）。
+   *
+   * Hpp 自己的控制器只在回合结束时判定；长时间不结束的任务需要把这个
+   * 阈值下发给支持原生自动压缩的 CLI（如 CodeBuddy），否则用户的阈值
+   * 在任务运行中完全不会生效。
+   */
+  resolveSessionCompactionThreshold(sessionId?: string | null): number {
+    const id = typeof sessionId === "string" ? sessionId.trim() : "";
+    const model = id ? this.sessionModels.get(id) : undefined;
+    return resolveContextCompactionThreshold(this.compactionThresholds, model);
+  }
+
+  /**
    * 把智能压缩阈值（%）热更新到压缩控制器。
    *
    * 阈值只按「渠道 + 模型」保存：同一个模型可能开着多个会话，一起切换。
@@ -1965,6 +1978,8 @@ export function registerAgentHandlers(getWindow: () => BrowserWindow | null) {
         // 会话级优先、没切过就用全局默认；每轮重新读，工具栏关掉后下一条消息就生效。
           clientMessageId: options?.clientMessageId,
         action: options?.action,
+        // 支持原生自动压缩的 CLI 用它把“长任务中途不触发 Hpp 压缩”补上。
+        contextCompactionThreshold: agentManager.resolveSessionCompactionThreshold(sessionId),
       });
       return { success: true };
     } catch (err: unknown) {

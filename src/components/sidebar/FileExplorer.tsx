@@ -462,10 +462,13 @@ export function FileExplorer() {
   }, [closeContextMenu]);
 
   const openInExplorer = useCallback(async (entries: FileEntry[]) => {
+    let fellBackToParent = false;
     for (const entry of entries) {
       const result = await window.electronAPI.showItemInFolder(entry.path);
       if (!result.success) showAppAlert(result.error || `无法打开：${entry.name}`);
+      else if (result.fellBackToParent) fellBackToParent = true;
     }
+    if (fellBackToParent) showFloatingToastMessage("文件已不存在，已打开所在文件夹");
     closeContextMenu();
   }, [closeContextMenu]);
 
