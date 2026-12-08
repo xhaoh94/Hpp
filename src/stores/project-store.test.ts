@@ -48,31 +48,6 @@ describe("project store remote session creation", () => {
     expect(state.projects[0].sessions.map((session) => session.id)).toEqual([desktopSession.id, remoteSession.id]);
   });
 
-  it("记录会话的用户活动时间但不改变当前选中的会话", () => {
-    useProjectStore.setState({
-      projects: [{
-        ...useProjectStore.getState().projects[0],
-        sessions: [
-          desktopSession,
-          {
-            ...desktopSession,
-            id: "other-session",
-            title: "Other session",
-            lastActiveAt: "2025-12-01T00:00:00.000Z",
-          },
-        ],
-      }],
-    });
-
-    useProjectStore.getState().touchSession(desktopSession.id);
-    const sessions = useProjectStore.getState().projects[0].sessions;
-    expect(sessions.find((session) => session.id === desktopSession.id)?.lastActiveAt)
-      .not.toBe(desktopSession.lastActiveAt);
-    expect(sessions.find((session) => session.id === "other-session")?.lastActiveAt)
-      .toBe("2025-12-01T00:00:00.000Z");
-    expect(useProjectStore.getState().activeSessionId).toBe(desktopSession.id);
-  });
-
   it("disposes runtime state when a session is closed and keeps it recoverable", () => {
     useProjectStore.setState({
       agentStatuses: { [desktopSession.id]: "running" },

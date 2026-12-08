@@ -81,8 +81,6 @@ interface ProjectState {
   closeSession: (projectId: string, sessionId: string) => void;
   reopenSession: (projectId: string, sessionId: string) => void;
   setActiveSession: (sessionId: string | null) => void;
-  /** 记录会话最近一次出现用户活动（例如发消息），用于侧栏的项目过滤。 */
-  touchSession: (sessionId: string) => void;
   upsertSessionReference: (projectId: string, sessionId: string, reference: SessionReference) => void;
   removeSessionReference: (projectId: string, sessionId: string, sourceSessionId: string) => void;
   setSessionForkContext: (projectId: string, sessionId: string, forkContext?: SessionForkContext) => void;
@@ -294,23 +292,6 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         ),
       })),
     };
-  }),
-
-  touchSession: (sessionId) => set((s) => {
-    if (!sessionId) return {};
-    const now = new Date().toISOString();
-    let changed = false;
-    const projects = s.projects.map((project) => {
-      if (!project.sessions.some((session) => session.id === sessionId)) return project;
-      changed = true;
-      return {
-        ...project,
-        sessions: project.sessions.map((session) => (
-          session.id === sessionId ? { ...session, lastActiveAt: now } : session
-        )),
-      };
-    });
-    return changed ? { projects } : {};
   }),
 
   upsertSessionReference: (projectId, sessionId, reference) =>

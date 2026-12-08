@@ -71,24 +71,89 @@
   flex-shrink: 0;
 }
 
-/* 新增项目左侧的过滤开关：沿用 .btn-add 的方框按钮样式，开启时高亮。 */
-.sidebar-stale-filter-button[aria-pressed="true"] {
-  color: var(--accent-color);
-  border-color: color-mix(in srgb, var(--accent-color) 55%, var(--border-color));
-  background: color-mix(in srgb, var(--accent-color) 12%, transparent);
+.project-hidden-popover {
+  position: fixed;
+  z-index: 1300;
+  width: 232px;
+  max-height: min(320px, calc(100vh - 80px));
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
 }
 
-.sidebar-stale-filter-button:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent-color) 32%, transparent);
-  outline-offset: 2px;
+.project-hidden-popover-title {
+  padding: 4px 8px 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
 }
 
-.project-hidden-hint {
-  padding: 10px 8px 4px;
+.project-hidden-popover-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.project-hidden-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
-  line-height: 1.5;
-  text-align: center;
+  text-align: left;
+  cursor: pointer;
+}
+
+.project-hidden-popover-item + .project-hidden-popover-item {
+  border-top: 1px solid var(--border-color);
+  border-radius: 0;
+}
+
+.project-hidden-popover-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.project-hidden-popover-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.project-hidden-popover-name {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-hidden-popover-path {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-hidden-popover-hint {
+  margin-top: 4px;
+  padding: 4px 8px 2px;
+  border-top: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  font-size: 10px;
 }
 
 .project-form,

@@ -22,7 +22,7 @@ import { shouldCreateSessionDirectly } from "@/lib/new-session-flow";
 import { ProjectEditModal } from "./ProjectEditModal";
 import { NewSessionModal } from "./NewSessionModal";
 import { showAppAlert, showAppConfirm } from "@/lib/app-dialog";
-import { GitBranch, Pencil, Terminal, Activity } from "lucide-react";
+import { GitBranch, Pencil, Terminal, Activity, EyeOff } from "lucide-react";
 
 const AGENT_SETTINGS_UPDATED_EVENT = "agent-settings-updated";
 
@@ -58,11 +58,13 @@ interface Props {
   gitBranch?: string;
   /** 打开 Git 工作台并选中本项目页签，由 ProjectView 统一托管。 */
   onOpenGit?: (projectId: string) => void;
+  /** 临时从侧栏隐藏本项目（不删除数据），由 ProjectView 负责持久化。 */
+  onHideProject?: (projectId: string) => void;
   /** 工作台操作后 +1，用来让新建会话弹窗重新探测 worktree 可用性。 */
   gitProbeVersion?: number;
 }
 
-export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRepo = false, gitBranch, onOpenGit, gitProbeVersion = 0 }: Props) {
+export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRepo = false, gitBranch, onOpenGit, onHideProject, gitProbeVersion = 0 }: Props) {
   const {
     removeProject,
     removeSession,
@@ -492,6 +494,17 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
                 <GitBranch size={12} strokeWidth={1.8} />
               </button>
             )}
+            <button
+              className="project-edit-btn"
+              onClick={(event) => {
+                event.stopPropagation();
+                onHideProject?.(project.id);
+              }}
+              title="临时隐藏项目"
+              aria-label={`临时隐藏项目：${project.name}`}
+            >
+              <EyeOff size={12} strokeWidth={1.8} />
+            </button>
             <button
               className="project-edit-btn"
               onClick={(event) => {

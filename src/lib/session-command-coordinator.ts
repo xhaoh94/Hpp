@@ -1043,9 +1043,6 @@ export async function sendMessage(input: {
         composerDocument: message.composerDocument,
       }, input.sessionId);
       useProjectStore.getState().setAgentStatus(input.sessionId, "running");
-      // 用户在同一会话里连续发消息时不会重新切换会话；这里补记活动时间，
-      // 侧栏的项目过滤才不会把仍在使用的项目误判成“长期没有会话”。
-      useProjectStore.getState().touchSession(input.sessionId);
       if (useChatStore.getState().activeSessionId === input.sessionId) useChatStore.getState().setStreaming(true);
       input.hooks?.onSendStarted?.(input.sessionId);
     });

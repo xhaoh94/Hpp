@@ -28,7 +28,7 @@ import {
   withDefaultWorkspace,
 } from "@/lib/default-workspace";
 import { GENERAL_SETTINGS_UPDATED_EVENT, type GeneralSettingsUpdatedDetail } from "@/lib/app-events";
-import { readProjectVisibilitySettings } from "@/lib/project-visibility";
+import { readHiddenProjectIds } from "@/lib/project-visibility";
 import { useAppStore } from "@/stores/app-store";
 import { parseComposerDraftSnapshot } from "@/lib/composer-history";
 import { parseComposerDocument } from "@shared/composer-document";
@@ -1040,9 +1040,8 @@ export function useDataPersistence() {
     ]).then(async ([projectData, modelData, settingsData, homeDir]) => {
       if (cancelled || !persistenceHydration.isCurrent(hydrationGeneration)) return;
 
-      // 项目侧栏的“隐藏长期未活动项目”开关与阈值也从通用设置恢复，
-      // 这样不打开设置页也能保持上次的选择。
-      useAppStore.setState(readProjectVisibilitySettings(settingsData));
+      // 侧栏里被临时隐藏的项目也从通用设置恢复；只影响展示，不碰项目数据。
+      useAppStore.setState({ hiddenProjectIds: readHiddenProjectIds(settingsData) });
 
       _defaultWorkspaceHomeDir = typeof homeDir === "string" ? homeDir : "";
       const defaultWorkspacePath = resolveDefaultWorkspacePath(
