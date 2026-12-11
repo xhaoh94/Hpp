@@ -64,6 +64,8 @@ type ChatComposerProps = {
   compactionInProgress?: boolean;
   interactionDisabled?: boolean;
   sessionInitializing?: boolean;
+  /** 当前 Agent 是否支持真正的中途插话；不支持时快捷键退化为优先排队。 */
+  guidanceSupported?: boolean;
   isAwaitingUIResponse: boolean;
   inputHasText: boolean;
   pendingFiles: PendingFile[];
@@ -112,6 +114,7 @@ export const ChatComposer = memo(function ChatComposer({
   compactionInProgress = false,
   interactionDisabled = false,
   sessionInitializing = false,
+  guidanceSupported = true,
   isAwaitingUIResponse,
   inputHasText,
   pendingFiles,
@@ -173,7 +176,7 @@ export const ChatComposer = memo(function ChatComposer({
         : !hasPendingContent;
   const placeholder = compactionInProgress
     ? "上下文压缩中，发送后将进入队列"
-    : getChatComposerPlaceholder(interactionDisabled, activeQuestionnaire, sendKey);
+    : getChatComposerPlaceholder(interactionDisabled, activeQuestionnaire, sendKey, guidanceSupported);
   const sendTitle = sessionInitializing
     ? "会话后端启动中，就绪后可发送"
     : compactionInProgress

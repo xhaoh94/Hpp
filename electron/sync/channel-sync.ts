@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
-import { ipcMain } from "electron";
-import { mkdir, readFile, writeFile } from "fs/promises";
-import { dirname, join } from "path";
+import { ipcMain, dialog } from "electron";
+import { mkdir, readFile, stat, writeFile } from "fs/promises";
+import { basename, dirname, join } from "path";
 import {
   isValidAgentConfigExport,
   type AgentConfigExportData,
@@ -45,6 +45,7 @@ import {
   readNasServerSource,
   readRemoteChannelSyncToken,
   undeployChannelSyncService,
+  type SshCredential,
 } from "./nas-deploy";
 import { decryptSecret, encryptSecret, getSecretStorageStatus } from "./secret-store";
 
@@ -143,8 +144,17 @@ function normalizeTarget(value: unknown): ChannelSyncTarget | undefined {
   return {
     id: typeof value.id === "string" && value.id ? value.id : randomUUID(),
     ...validated.value,
+    authMethod: value.authMethod === "key" ? "key" : "password",
     encryptedPassword:
       typeof value.encryptedPassword === "string" ? value.encryptedPassword : undefined,
+    encryptedPrivateKey:
+      typeof value.encryptedPrivateKey === "string" ? value.encryptedPrivateKey : undefined,
+    privateKeyPath:
+      typeof value.privateKeyPath === "string" ? value.privateKeyPath : undefined,
+    privateKeyName:
+      typeof value.privateKeyName === "string" ? value.privateKeyName : undefined,
+    encryptedPassphrase:
+      typeof value.encryptedPassphrase === "string" ? value.encryptedPassphrase : undefined,
     encryptedToken: typeof value.encryptedToken === "string" ? value.encryptedToken : undefined,
     hostFingerprint:
       typeof value.hostFingerprint === "string" ? value.hostFingerprint : undefined,
@@ -269,7 +279,10 @@ function toView(
     host: target.host,
     sshPort: target.sshPort,
     sshUser: target.sshUser,
+    authMethod: target.authMethod === "key" ? "key" : "password",
     hasPassword: !!target.encryptedPassword,
+    hasPrivateKey: !!target.encryptedPrivateKey,
+    privateKeyName: target.privateKeyName,
     servicePort: target.servicePort,
     deployPath: target.deployPath,
     image: target.image,
@@ -293,17 +306,97 @@ async function buildViews(file: StoredFile): Promise<ChannelSyncTargetView[]> {
   return file.targets.map((target) => toView(target, file.activeTargetId, activeToken));
 }
 
-function resolvePassword(target: ChannelSyncTarget, override?: unknown): string | undefined {
-  if (typeof override === "string" && override) return override;
-  return decryptSecret(target.encryptedPassword);
+const MAX_PRIVATE_KEY_BYTES = 256 * 1024;
+
+/** 读取并校验用户选择的私钥文件；只返回内容，不把内容暴露给渲染端。 */
+async function readPrivateKeyFile(
+  filePath: string,
+): Promise<{ ok: true; content: string; name: string } | { ok: false; error: string }> {
+  const normalized = filePath.trim();
+  if (!normalized) return { ok: false, error: "请选择 SSH 私钥文件。" };
+  let fileStat: Awaited<ReturnType<typeof stat>>;
+  try {
+    fileStat = await stat(normalized);
+  } catch {
+    return { ok: false, error: "读取私钥失败：文件不存在或不可读。" };
+  }
+  if (!fileStat.isFile()) return { ok: false, error: "私钥路径不是文件。" };
+  if (fileStat.size > MAX_PRIVATE_KEY_BYTES) {
+    return { ok: false, error: "私钥文件过大（上限 256 KB）。" };
+  }
+  try {
+    const content = await readFile(normalized, "utf8");
+    if (!content.includes("PRIVATE KEY")) {
+      return { ok: false, error: "这个文件看起来不是 SSH 私钥（找不到 PRIVATE KEY 标记）。" };
+    }
+    return { ok: true, content, name: basename(normalized) };
+  } catch {
+    return { ok: false, error: "读取私钥失败：请确认文件权限。" };
+  }
 }
 
-function credentialOf(target: ChannelSyncTarget, password: string) {
+interface ResolvedSshCredential {
+  credential?: SshCredential;
+  error?: string;
+}
+
+/**
+ * 解析目标的 SSH 凭证。
+ *
+ * 密码认证：override 里的 password（或已保存密码）用于 SSH 登录；
+ * 密钥认证：私钥优先，password 只作为 sudo 密码传给远端提权。
+ */
+async function resolveCredential(
+  target: ChannelSyncTarget,
+  override?: unknown,
+): Promise<ResolvedSshCredential> {
+  const record = isRecord(override) ? override : {};
+  const overridePassword = typeof override === "string"
+    ? override
+    : typeof record.password === "string" ? record.password : undefined;
+  const overridePrivateKeyPath = typeof record.privateKeyPath === "string"
+    ? record.privateKeyPath.trim()
+    : "";
+  const overridePassphrase = typeof record.passphrase === "string"
+    ? record.passphrase
+    : undefined;
+
+  const password = overridePassword || decryptSecret(target.encryptedPassword);
+  const authMethod = target.authMethod === "key" ? "key" : "password";
+  if (authMethod === "password") {
+    if (!password) return { error: "请填写 SSH 密码。" };
+    return {
+      credential: {
+        host: target.host,
+        port: target.sshPort,
+        username: target.sshUser,
+        password,
+      },
+    };
+  }
+
+  let privateKey = decryptSecret(target.encryptedPrivateKey);
+  if (!privateKey && target.privateKeyPath) {
+    const stored = await readPrivateKeyFile(target.privateKeyPath);
+    if (stored.ok) privateKey = stored.content;
+  }
+  if (overridePrivateKeyPath) {
+    const picked = await readPrivateKeyFile(overridePrivateKeyPath);
+    if (!picked.ok) return { error: picked.error };
+    privateKey = picked.content;
+  }
+  if (!privateKey) return { error: "请选择 SSH 私钥文件。" };
+
+  const passphrase = overridePassphrase ?? decryptSecret(target.encryptedPassphrase);
   return {
-    host: target.host,
-    port: target.sshPort,
-    username: target.sshUser,
-    password,
+    credential: {
+      host: target.host,
+      port: target.sshPort,
+      username: target.sshUser,
+      ...(password ? { password } : {}),
+      privateKey,
+      ...(passphrase ? { passphrase } : {}),
+    },
   };
 }
 
@@ -411,15 +504,17 @@ export function getChannelSyncSecretStorageStatus(): ChannelSyncSecretStorageSta
  * Linux 上的「安全存储不可用」几乎都是缺少 Secret Service（gnome-keyring /
  * KWallet）造成的，所以直接把下一步操作写出来，而不是只回一句「不可用」。
  */
-function secretStorageUnavailableError(what: "SSH 密码" | "服务 Token"): string {
+function secretStorageUnavailableError(
+  what: "SSH 密码" | "sudo 密码" | "SSH 私钥" | "私钥 passphrase" | "服务 Token",
+): string {
   const hint =
     process.platform === "linux"
       ? "请安装并启动 gnome-keyring 或 KWallet（Secret Service）后重试。"
       : "请确认系统凭据管理器可用后重试。";
   const fallback =
-    what === "SSH 密码"
-      ? "可以去掉「仅使用系统密钥环」的限制，或留空密码、部署时临时填写。"
-      : "请检查用户数据目录是否可写。";
+    what === "服务 Token"
+      ? "请检查用户数据目录是否可写。"
+      : "可以去掉「仅使用系统密钥环」的限制，或留空、部署时临时填写。";
   return `系统安全存储不可用，无法保存${what}。${hint}${fallback}`;
 }
 
@@ -439,6 +534,7 @@ export async function saveChannelSyncTarget(input: unknown): Promise<ChannelSync
   });
   if (!validated.ok) return { success: false, error: validated.error };
 
+  const authMethod = input.authMethod === "key" ? "key" : "password";
   const passwordInput = typeof input.password === "string" ? input.password : undefined;
   let encryptedPassword: string | undefined;
   if (passwordInput) {
@@ -448,7 +544,50 @@ export async function saveChannelSyncTarget(input: unknown): Promise<ChannelSync
       allowLocalFallback: input.passwordStorage !== "system",
     });
     if (!encryptedPassword) {
-      return { success: false, error: secretStorageUnavailableError("SSH 密码") };
+      return {
+        success: false,
+        error: secretStorageUnavailableError(authMethod === "key" ? "sudo 密码" : "SSH 密码"),
+      };
+    }
+  }
+
+  // 密钥认证：私钥内容只在这里读取并加密；keepPrivateKeySessionOnly 时完全不落盘。
+  const keepPrivateKeySessionOnly = input.keepPrivateKeySessionOnly === true;
+  const privateKeyPathInput = typeof input.privateKeyPath === "string"
+    ? input.privateKeyPath.trim()
+    : "";
+  const passphraseInput = typeof input.passphrase === "string" ? input.passphrase : undefined;
+  let encryptedPrivateKey: string | undefined;
+  let privateKeyName: string | undefined;
+  let encryptedPassphrase: string | undefined;
+  if (authMethod === "key" && !keepPrivateKeySessionOnly) {
+    const inlineKey = typeof input.privateKey === "string" ? input.privateKey.trim() : "";
+    if (inlineKey) {
+      if (!inlineKey.includes("PRIVATE KEY")) {
+        return { success: false, error: "私钥内容格式不对（找不到 PRIVATE KEY 标记）。" };
+      }
+      encryptedPrivateKey = encryptSecret(inlineKey, {
+        allowLocalFallback: input.privateKeyStorage !== "system",
+      });
+      privateKeyName = privateKeyPathInput ? basename(privateKeyPathInput) : undefined;
+    } else if (privateKeyPathInput) {
+      const picked = await readPrivateKeyFile(privateKeyPathInput);
+      if (!picked.ok) return { success: false, error: picked.error };
+      encryptedPrivateKey = encryptSecret(picked.content, {
+        allowLocalFallback: input.privateKeyStorage !== "system",
+      });
+      privateKeyName = picked.name;
+    }
+    if (encryptedPrivateKey === undefined && privateKeyPathInput) {
+      return { success: false, error: secretStorageUnavailableError("SSH 私钥") };
+    }
+    if (passphraseInput) {
+      encryptedPassphrase = encryptSecret(passphraseInput, {
+        allowLocalFallback: input.privateKeyStorage !== "system",
+      });
+      if (!encryptedPassphrase) {
+        return { success: false, error: secretStorageUnavailableError("私钥 passphrase") };
+      }
     }
   }
 
@@ -472,12 +611,35 @@ export async function saveChannelSyncTarget(input: unknown): Promise<ChannelSync
     const next = await mutateStored((current) => {
       const existing = current.targets.find((target) => target.id === id);
       savedId = existing?.id || id;
+      // 旧目标没有 authMethod（默认密码），不能因为字段缺省而把已有密码当成“切换过”。
+      const existingAuthMethod = existing?.authMethod === "key" ? "key" : "password";
       const target: ChannelSyncTarget = {
         id: savedId,
         ...validated.value,
-        // undefined 表示沿用已有密码；空字符串表示显式清除。
+        authMethod,
+        // undefined 表示沿用已有密码；空字符串表示显式清除；切换认证方式时清掉旧值。
         encryptedPassword:
-          passwordInput === undefined ? existing?.encryptedPassword : encryptedPassword,
+          passwordInput === undefined
+            ? (existingAuthMethod === authMethod ? existing?.encryptedPassword : undefined)
+            : encryptedPassword,
+        encryptedPrivateKey:
+          authMethod === "key" && !keepPrivateKeySessionOnly
+            ? (encryptedPrivateKey ?? (existingAuthMethod === "key" ? existing?.encryptedPrivateKey : undefined))
+            : undefined,
+        privateKeyPath:
+          authMethod === "key" && !keepPrivateKeySessionOnly
+            ? (privateKeyPathInput || (existingAuthMethod === "key" ? existing?.privateKeyPath : undefined))
+            : undefined,
+        privateKeyName:
+          authMethod === "key" && !keepPrivateKeySessionOnly
+            ? (privateKeyName || (existingAuthMethod === "key" ? existing?.privateKeyName : undefined))
+            : undefined,
+        encryptedPassphrase:
+          authMethod === "key" && !keepPrivateKeySessionOnly
+            ? (passphraseInput === undefined
+              ? (existingAuthMethod === "key" ? existing?.encryptedPassphrase : undefined)
+              : encryptedPassphrase)
+            : undefined,
         encryptedToken:
           tokenInput === undefined ? existing?.encryptedToken : encryptedTokenInput,
         hostFingerprint: existing?.hostFingerprint,
@@ -636,11 +798,11 @@ export async function probeChannelSyncTargetById(
   const target = file.targets.find((item) => item.id === targetId);
   if (!target) return { success: false, error: "目标不存在。" };
 
-  const password = resolvePassword(target, overridePassword);
-  if (!password) return { success: false, error: "请填写 SSH 密码。" };
+  const resolved = await resolveCredential(target, overridePassword);
+  if (!resolved.credential) return { success: false, error: resolved.error || "SSH 凭证无效。" };
 
   const result = await probeChannelSyncTarget({
-    credential: credentialOf(target, password),
+    credential: resolved.credential,
     servicePort: target.servicePort,
     deployPath: target.deployPath,
     image: target.image,
@@ -671,9 +833,9 @@ export async function checkChannelSyncTargetById(
   const target = file.targets.find((item) => item.id === targetId);
   if (!target) return { success: false, status: "unknown", error: "目标不存在。" };
 
-  const password = resolvePassword(target, overridePassword);
+  const resolved = await resolveCredential(target, overridePassword);
   const result = await checkChannelSyncTarget({
-    credential: password ? credentialOf(target, password) : undefined,
+    credential: resolved.credential,
     serviceUrl: buildChannelSyncServiceUrl(target.host, target.servicePort),
     expectedFingerprint: target.hostFingerprint,
     image: target.image,
@@ -753,10 +915,10 @@ async function persistAdoptedToken(
  */
 async function inspectExistingDeployment(
   target: ChannelSyncTarget,
-  password: string,
+  credential: SshCredential,
 ): Promise<ExistingDeploymentInspection> {
   const probe = await probeChannelSyncTarget({
-    credential: credentialOf(target, password),
+    credential,
     servicePort: target.servicePort,
     deployPath: target.deployPath,
     image: target.image,
@@ -770,7 +932,7 @@ async function inspectExistingDeployment(
   }
 
   const remote = await readRemoteChannelSyncToken({
-    credential: credentialOf(target, password),
+    credential,
     deployPath: target.deployPath,
     expectedFingerprint: target.hostFingerprint,
   });
@@ -819,10 +981,10 @@ export async function adoptChannelSyncTargetById(
   const target = file.targets.find((item) => item.id === targetId);
   if (!target) return { success: false, error: "目标不存在。" };
 
-  const password = resolvePassword(target, overridePassword);
-  if (!password) return { success: false, error: "请填写 SSH 密码。" };
+  const resolved = await resolveCredential(target, overridePassword);
+  if (!resolved.credential) return { success: false, error: resolved.error || "SSH 凭证无效。" };
 
-  const existing = await inspectExistingDeployment(target, password);
+  const existing = await inspectExistingDeployment(target, resolved.credential);
   if (existing.kind === "invalid") return { success: false, error: existing.error };
   if (existing.kind === "not_deployed") {
     return { success: false, error: "服务器上没有检测到运行中的部署，请直接部署。" };
@@ -850,8 +1012,8 @@ export async function deployChannelSyncTargetById(
   const target = file.targets.find((item) => item.id === targetId);
   if (!target) return { success: false, error: "目标不存在。" };
 
-  const password = resolvePassword(target, overridePassword);
-  if (!password) return { success: false, error: "请填写 SSH 密码。" };
+  const resolved = await resolveCredential(target, overridePassword);
+  if (!resolved.credential) return { success: false, error: resolved.error || "SSH 凭证无效。" };
 
   let serverSource: string;
   try {
@@ -864,7 +1026,7 @@ export async function deployChannelSyncTargetById(
   // 本地没有可用 Token（换机 / 密文解不开）时，先看远端是不是已经部署好了：
   // 能用就直接接管，绝不为了拿 Token 去重启正在跑的容器。
   if (!existingToken) {
-    const existing = await inspectExistingDeployment(target, password);
+    const existing = await inspectExistingDeployment(target, resolved.credential);
     if (existing.kind === "invalid") {
       return { success: false, error: existing.error };
     }
@@ -886,7 +1048,7 @@ export async function deployChannelSyncTargetById(
   const serviceUrl = buildChannelSyncServiceUrl(target.host, target.servicePort);
 
   const outcome = await deployChannelSyncService({
-    credential: credentialOf(target, password),
+    credential: resolved.credential,
     servicePort: target.servicePort,
     deployPath: target.deployPath,
     image: target.image,
@@ -956,11 +1118,11 @@ export async function undeployChannelSyncTargetById(
   const target = file.targets.find((item) => item.id === targetId);
   if (!target) return { success: false, error: "目标不存在。" };
 
-  const password = resolvePassword(target, options.password);
-  if (!password) return { success: false, error: "请填写 SSH 密码。" };
+  const resolved = await resolveCredential(target, options);
+  if (!resolved.credential) return { success: false, error: resolved.error || "SSH 凭证无效。" };
 
   const outcome = await undeployChannelSyncService({
-    credential: credentialOf(target, password),
+    credential: resolved.credential,
     deployPath: target.deployPath,
     removeData: options.removeData === true,
     expectedFingerprint: target.hostFingerprint,
@@ -1185,33 +1347,46 @@ export function registerChannelSyncHandlers(): void {
       testChannelSyncConnection(),
     ),
   );
-  ipcMain.handle("channelSync:adoptTarget", (_event, targetId: unknown, password: unknown) =>
+  ipcMain.handle("channelSync:pickPrivateKey", async () => {
+    const result = await dialog.showOpenDialog({
+      title: "选择 SSH 私钥",
+      properties: ["openFile"],
+      filters: [
+        { name: "SSH 私钥", extensions: ["pem", "key", "rsa", "ed25519", "ecdsa", "openssh"] },
+        { name: "所有文件", extensions: ["*"] },
+      ],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const keyPath = result.filePaths[0];
+    return { path: keyPath, name: basename(keyPath) };
+  });
+  ipcMain.handle("channelSync:adoptTarget", (_event, targetId: unknown, override: unknown) =>
     guard(
       "adoptTarget",
       { success: false, error: "接管失败。" } as ChannelSyncTargetActionResult,
-      () => adoptChannelSyncTargetById(targetId, password),
+      () => adoptChannelSyncTargetById(targetId, override),
     ),
   );
-  ipcMain.handle("channelSync:probeTarget", (_event, targetId: unknown, password: unknown) =>
+  ipcMain.handle("channelSync:probeTarget", (_event, targetId: unknown, override: unknown) =>
     guard(
       "probeTarget",
       { success: false, error: "探测失败。" } as ChannelSyncProbeResult,
-      () => probeChannelSyncTargetById(targetId, password),
+      () => probeChannelSyncTargetById(targetId, override),
     ),
   );
-  ipcMain.handle("channelSync:checkTarget", (_event, targetId: unknown, password: unknown) =>
+  ipcMain.handle("channelSync:checkTarget", (_event, targetId: unknown, override: unknown) =>
     guard(
       "checkTarget",
       { success: false, status: "unknown", error: "检查失败。" } as ChannelSyncCheckResult,
-      () => checkChannelSyncTargetById(targetId, password),
+      () => checkChannelSyncTargetById(targetId, override),
     ),
   );
-  ipcMain.handle("channelSync:deployTarget", (event, targetId: unknown, password: unknown) =>
+  ipcMain.handle("channelSync:deployTarget", (event, targetId: unknown, override: unknown) =>
     guard(
       "deployTarget",
       { success: false, error: "部署失败。" } as ChannelSyncDeployResult,
       () =>
-        deployChannelSyncTargetById(targetId, password, (progress) => {
+        deployChannelSyncTargetById(targetId, override, (progress) => {
           if (!event.sender.isDestroyed()) {
             event.sender.send("channelSync:deployProgress", { targetId, ...progress });
           }

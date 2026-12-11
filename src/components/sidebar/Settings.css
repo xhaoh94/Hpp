@@ -6106,7 +6106,18 @@
   font-family: var(--font-mono);
 }
 
-.channel-sync-field input:focus {
+.channel-sync-field select {
+  padding: 7px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.channel-sync-field input:focus,
+.channel-sync-field select:focus {
   outline: none;
   border-color: var(--accent-color);
 }

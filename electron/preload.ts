@@ -47,8 +47,10 @@ import type { AgentSubagentConfig } from "../shared/agent-subagent";
 import type {
   ChannelSyncBackupResult,
   ChannelSyncCheckResult,
+  ChannelSyncCredentialOverride,
   ChannelSyncDeployEvent,
   ChannelSyncDeployResult,
+  ChannelSyncPrivateKeyPickResult,
   ChannelSyncProbeResult,
   ChannelSyncPullResult,
   ChannelSyncSecretStorageStatus,
@@ -144,6 +146,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   openPathInShell: (filePath: string) => ipcRenderer.invoke("fs:openPath", filePath),
   openProjectInEditor: (projectPath: string, editorId: string) =>
     ipcRenderer.invoke("fs:openProjectInEditor", projectPath, editorId),
+  openProjectInTerminal: (projectPath: string) =>
+    ipcRenderer.invoke("fs:openInTerminal", projectPath),
   getEditorIcon: (editorId: string) =>
     ipcRenderer.invoke("fs:getEditorIcon", editorId),
   listInstalledEditors: () =>
@@ -428,6 +432,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("channelSync:listTargets"),
   channelSyncGetSecretStorageStatus: (): Promise<ChannelSyncSecretStorageStatus> =>
     ipcRenderer.invoke("channelSync:getSecretStorageStatus"),
+  channelSyncPickPrivateKey: (): Promise<ChannelSyncPrivateKeyPickResult | null> =>
+    ipcRenderer.invoke("channelSync:pickPrivateKey"),
   channelSyncSaveTarget: (input: ChannelSyncTargetInput): Promise<ChannelSyncTargetActionResult> =>
     ipcRenderer.invoke("channelSync:saveTarget", input),
   channelSyncRemoveTarget: (targetId: string): Promise<ChannelSyncTargetActionResult> =>
@@ -438,17 +444,17 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("channelSync:clearFingerprint", targetId),
   channelSyncTest: (): Promise<ChannelSyncTestResult> =>
     ipcRenderer.invoke("channelSync:test"),
-  channelSyncProbeTarget: (targetId: string, password?: string): Promise<ChannelSyncProbeResult> =>
-    ipcRenderer.invoke("channelSync:probeTarget", targetId, password),
-  channelSyncCheckTarget: (targetId: string, password?: string): Promise<ChannelSyncCheckResult> =>
-    ipcRenderer.invoke("channelSync:checkTarget", targetId, password),
-  channelSyncDeployTarget: (targetId: string, password?: string): Promise<ChannelSyncDeployResult> =>
-    ipcRenderer.invoke("channelSync:deployTarget", targetId, password),
+  channelSyncProbeTarget: (targetId: string, override?: ChannelSyncCredentialOverride): Promise<ChannelSyncProbeResult> =>
+    ipcRenderer.invoke("channelSync:probeTarget", targetId, override),
+  channelSyncCheckTarget: (targetId: string, override?: ChannelSyncCredentialOverride): Promise<ChannelSyncCheckResult> =>
+    ipcRenderer.invoke("channelSync:checkTarget", targetId, override),
+  channelSyncDeployTarget: (targetId: string, override?: ChannelSyncCredentialOverride): Promise<ChannelSyncDeployResult> =>
+    ipcRenderer.invoke("channelSync:deployTarget", targetId, override),
   channelSyncAdoptTarget: (
     targetId: string,
-    password?: string,
+    override?: ChannelSyncCredentialOverride,
   ): Promise<ChannelSyncTargetActionResult> =>
-    ipcRenderer.invoke("channelSync:adoptTarget", targetId, password),
+    ipcRenderer.invoke("channelSync:adoptTarget", targetId, override),
   channelSyncUndeployTarget: (
     targetId: string,
     options?: ChannelSyncUndeployOptions,

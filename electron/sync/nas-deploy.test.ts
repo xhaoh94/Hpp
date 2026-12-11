@@ -1,5 +1,6 @@
 import { createServer } from "net";
 import { AddressInfo } from "net";
+import { utils } from "ssh2";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   connectSsh,
@@ -88,7 +89,20 @@ describe("SSH 连接", () => {
 
   it("密码错误时给出可操作的提示", async () => {
     const server = await startFakeNas();
-    await expect(connectSsh(credential(server.port, "wrong"))).rejects.toThrow(/用户名或密码/);
+    await expect(connectSsh(credential(server.port, "wrong"))).rejects.toThrow(/用户名或凭证/);
+  });
+
+  it("使用 SSH 私钥建立连接", async () => {
+    const server = await startFakeNas({ acceptPublicKey: true });
+    const clientKey = utils.generateKeyPairSync("rsa", { bits: 2048 }).private;
+    const connected = await connectSsh({
+      host: "127.0.0.1",
+      port: server.port,
+      username: "tester",
+      privateKey: clientKey,
+    });
+    expect(connected.fingerprint.startsWith("SHA256:")).toBe(true);
+    connected.session.close();
   });
 
   it("指纹不一致时拒绝连接", async () => {

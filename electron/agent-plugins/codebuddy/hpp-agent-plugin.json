@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "codebuddy",
   "name": "CodeBuddy",
-  "version": "1.0.19",
+  "version": "1.0.20",
   "minHppVersion": "0.1.0",
   "description": "Tencent CodeBuddy / WorkBuddy CLI programming agent",
   "entry": "agent.mjs",

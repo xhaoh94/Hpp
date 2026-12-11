@@ -123,27 +123,4 @@ describe("file explorer tree commands", () => {
     expect(source).toContain("<Copy");
     expect(source).toContain("已复制名字");
   });
-
-  it("offers a header menu to open the whole project in a detected editor", () => {
-    const source = readSource();
-
-    expect(source).toContain("在编辑器中打开项目");
-    // 用轻量探测，不跑慢的扩展版本查询。
-    expect(source).toContain("listInstalledEditors()");
-    expect(source).not.toContain("editorBridgeListTargets()");
-    // 菜单先弹、图标后补，不阻塞。
-    expect(source).toContain("setEditorMenu({ x, y, targets, icons: {} })");
-    expect(source).toContain("void Promise.all(");
-    expect(source).toContain("openProjectInEditor(activeWorkspacePath, editorId)");
-    expect(source).toContain('className="editor-app-menu"');
-    expect(source).toContain("getEditorIcon(target.id)");
-    expect(source).toContain("<EditorAppIcon editorId={target.id} iconDataUrl={editorMenu.icons[target.id]} />");
-    expect(source).toContain("<span>{target.label}</span>");
-    expect(source).not.toContain("VSCode 中打开项目");
-
-    const styles = readStyles();
-    expect(styles).toContain(".editor-app-menu {");
-    expect(styles).toContain(".editor-app-menu button {");
-    expect(styles).toContain(".editor-app-icon {");
-  });
 });

@@ -195,6 +195,9 @@ export type ChannelSyncTargetStatus =
   | "no_sudo"
   | "unreachable";
 
+/** SSH 认证方式：密码，或私钥文件。 */
+export type ChannelSyncAuthMethod = "password" | "key";
+
 export interface ChannelSyncTarget {
   id: string;
   name: string;
@@ -202,8 +205,18 @@ export interface ChannelSyncTarget {
   host: string;
   sshPort: number;
   sshUser: string;
+  /** 密码认证的 SSH 密码；密钥认证时是 sudo 密码（可为空）。 */
+  authMethod?: ChannelSyncAuthMethod;
   /** safeStorage 加密后的密码；空表示不保存，部署时临时输入。 */
   encryptedPassword?: string;
+  /** 加密后的私钥内容（OpenSSH / PEM）。 */
+  encryptedPrivateKey?: string;
+  /** 私钥文件路径，仅用于展示和重新读取，不是秘密。 */
+  privateKeyPath?: string;
+  /** 私钥文件名，供界面展示。 */
+  privateKeyName?: string;
+  /** 加密后的私钥 passphrase。 */
+  encryptedPassphrase?: string;
   /** safeStorage 加密后的服务 Token，用于备份 / 拉取。 */
   encryptedToken?: string;
   servicePort: number;
@@ -230,7 +243,14 @@ export interface ChannelSyncTargetView {
   host: string;
   sshPort: number;
   sshUser: string;
+  /** 当前使用的认证方式；旧目标默认密码。 */
+  authMethod: ChannelSyncAuthMethod;
+  /** 密码认证时是否已保存密码；密钥认证时表示是否已保存 sudo 密码。 */
   hasPassword: boolean;
+  /** 是否已保存私钥内容。 */
+  hasPrivateKey: boolean;
+  /** 已保存私钥的文件名（展示用）。 */
+  privateKeyName?: string;
   servicePort: number;
   deployPath: string;
   image: string;
@@ -256,7 +276,20 @@ export interface ChannelSyncTargetInput {
   host: string;
   sshPort?: number;
   sshUser: string;
+  authMethod?: ChannelSyncAuthMethod;
+  /**
+   * 密码认证时是 SSH 密码；密钥认证时是 sudo 密码（可选）。
+   * undefined 表示沿用原值，空字符串表示清除。
+   */
   password?: string;
+  /** 密钥认证：私钥文件路径，由主进程读取内容，渲染端不接触密钥本体。 */
+  privateKeyPath?: string;
+  /** 密钥认证：私钥内容；仅主进程内部使用，渲染端不要传。 */
+  privateKey?: string;
+  /** 密钥认证：私钥 passphrase（可选）。 */
+  passphrase?: string;
+  /** 只本次使用私钥，不落盘；保存时跳过读取/加密。 */
+  keepPrivateKeySessionOnly?: boolean;
   /**
    * 密码落盘方式：
    * - 不传（默认）：系统安全存储优先，不可用时用 Hpp 本地密钥兜底；
@@ -264,6 +297,8 @@ export interface ChannelSyncTargetInput {
    * - `"system"`：只用系统安全存储，不可用时拒绝保存。
    */
   passwordStorage?: "system" | "local";
+  /** 私钥/passphrase 的落盘方式，语义同 passwordStorage。 */
+  privateKeyStorage?: "system" | "local";
   /** 服务 Token：undefined 表示沿用原值，空字符串表示清除。 */
   token?: string;
   servicePort?: number;
@@ -421,10 +456,33 @@ export function describeChannelSyncTargetStatus(status: ChannelSyncTargetStatus)
 
 /** 卸载远端部署的选项。 */
 export interface ChannelSyncUndeployOptions {
-  /** 未保存密码时临时提供。 */
+  /** 未保存密码时临时提供（密钥认证时作为 sudo 密码）。 */
   password?: string;
+  /** 未保存私钥时临时提供的私钥文件路径。 */
+  privateKeyPath?: string;
+  /** 临时私钥的 passphrase。 */
+  passphrase?: string;
   /** 是否连同部署目录一起删除（会丢掉 data/ 里的历史备份）。 */
   removeData?: boolean;
+}
+
+/**
+ * 探测 / 部署 / 卸载时临时传入的 SSH 凭证。
+ * 目标上已保存的凭证优先，这里只覆盖未保存或用户临时修改的字段。
+ */
+export interface ChannelSyncCredentialOverride {
+  /** 密码认证的 SSH 密码；密钥认证时作为 sudo 密码。 */
+  password?: string;
+  /** 临时使用的私钥文件路径（仅本次）。 */
+  privateKeyPath?: string;
+  /** 临时私钥的 passphrase。 */
+  passphrase?: string;
+}
+
+/** 主进程选择私钥文件后返回给渲染端的展示信息，不包含私钥内容。 */
+export interface ChannelSyncPrivateKeyPickResult {
+  path: string;
+  name: string;
 }
 
 /** 目标增删改的返回。 */

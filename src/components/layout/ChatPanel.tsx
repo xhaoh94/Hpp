@@ -85,6 +85,7 @@ import { planUserMessageCode } from "@/lib/user-message-code";
 import { VideoThumbnail } from "@/components/shared/VideoThumbnail";
 import { LazyFilePreview } from "@/components/shared/LazyFilePreview";
 import { AgentConfigModal } from "@/components/sidebar/AgentConfigModal";
+import { ProjectOpenMenu } from "@/components/sidebar/ProjectOpenMenu";
 import { ContextUsageModal } from "./ContextUsageModal";
 import { TokenUsageModal } from "./TokenUsageModal";
 import { formatTokenCount } from "@/lib/token-usage-stats";
@@ -4255,6 +4256,7 @@ export function ChatPanel({
           />
         )}
         <div style={{ flex: 1 }} />
+        {activeWorkspacePath && <ProjectOpenMenu projectPath={activeWorkspacePath} />}
       </div>
 
       {/* Messages */}
@@ -4356,6 +4358,7 @@ export function ChatPanel({
           compactionInProgress={activeSessionCompacting}
           interactionDisabled={isForkingSession}
           sessionInitializing={activeSessionInitializing}
+          guidanceSupported={activeSessionSupportsGuidance}
           attachmentError={attachmentError}
           isAwaitingUIResponse={isAwaitingUIResponse}
           inputHasText={inputHasText}

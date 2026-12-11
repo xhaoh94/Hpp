@@ -91,6 +91,19 @@ const COMPACT_TIMEOUT_MS = 175_000;
  * 硬中断的概率。用户显式设置同名环境变量时不覆盖。
  */
 const DEFAULT_AUTOCOMPACT_PCT = "85";
+/**
+ * 插话看门狗：只有「本回合的 result 已经到达、CLI 却迟迟不接手插话」时才计时。
+ * 原回合还在跑（长工具循环）时插话只是排队，绝不能按固定时间杀进程——
+ * 那会把正常工作的 CLI 误杀成“提前退出”。计时期间 CLI 有任何输出都会重置。
+ *
+ * 注意：当前 CodeBuddy CLI（2.189.0）不支持 mid-turn steer，sendGuidance
+ * 已直接拒收，这段内部逻辑只为将来 CLI 支持后恢复，正常不会触发。
+ */
+/**
+ * steer 控制请求的响应超时。CLI 通常几十毫秒内回 control_response；
+ * 超时只把这条插话标记为失败让用户重试，绝不杀进程。
+ */
+const STEER_RESPONSE_TIMEOUT_MS = 15_000;
 
 /**
  * 把 Hpp 的会话压缩阈值翻译成 CLI 的自动压缩百分比。
@@ -206,13 +219,13 @@ const describeError = (value: unknown): string => {
 };
 
 /**
- * `--input-format stream-json` 的一行用户消息。
- * 图片用和 Claude Code 相同的 base64 content block；实测 CodeBuddy print 模式可直接识别。
+ * `--input-format stream-json` 的 content blocks（普通消息和 steer 插话共用）。
+ * 图片用和 Claude Code 相同的 base64 content block；实测 CodeBuddy 可直接识别。
  */
-export const buildStreamJsonUserMessage = (
+export const buildStreamJsonContent = (
   text: string,
   images: ReadonlyArray<{ data: string; mimeType: string }>,
-): string => {
+): UnknownRecord[] => {
   const content: UnknownRecord[] = [];
   if (text) content.push({ type: "text", text });
   for (const image of images) {
@@ -221,8 +234,17 @@ export const buildStreamJsonUserMessage = (
       source: { type: "base64", media_type: image.mimeType, data: image.data },
     });
   }
-  return `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`;
+  return content;
 };
+
+/** `--input-format stream-json` 的一行用户消息（新回合）。 */
+export const buildStreamJsonUserMessage = (
+  text: string,
+  images: ReadonlyArray<{ data: string; mimeType: string }>,
+): string => `${JSON.stringify({
+  type: "user",
+  message: { role: "user", content: buildStreamJsonContent(text, images) },
+})}\n`;
 
 const normalizeImagePayload = (images: unknown): Array<{ data: string; mimeType: string }> => (
   (Array.isArray(images) ? images : []).flatMap((rawImage) => {
@@ -252,14 +274,21 @@ export class CodebuddyAgent {
   private turnRevision = 0;
   private turnKind: "chat" | "compact" = "chat";
   private streamedText = false;
+  /** 本回合是否已经输出过正文（用于识别“没发 result 但实际已答完”的 CLI 收尾）。 */
+  private sawAssistantText = false;
   private thinkingOpen = false;
   private thinkingStreamed = false;
   private usageReported = false;
   private contextReported = false;
   private resultSeen = false;
-  /** 已写入 stdin、还没拿到对应 result 的引导条数。 */
+  /** 正在等待 CLI 回 control_response 的 steer 请求数。 */
   private pendingGuidance = 0;
-  private guidanceTimeout: ReturnType<typeof setTimeout> | null = null;
+  /** request_id → steer 请求的等待器。 */
+  private pendingSteers = new Map<string, {
+    resolve: (result: { steered: boolean; reason?: string; ownerRequestId?: string }) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
   /** result 后的延迟关闭窗口；竞态期间写入的引导会取消它。 */
   private pendingCloseTimer: ReturnType<typeof setTimeout> | null = null;
   /** Plan 模式下 TaskCreate/TaskUpdate 构建的步骤（CLI 自己规划，Hpp 负责展示）。 */
@@ -503,7 +532,7 @@ export class CodebuddyAgent {
     this.turnRevision += 1;
     this.turnActive = false;
     this.proc = null;
-    this.clearGuidanceTimeout();
+    this.rejectPendingSteers("回合已取消");
     this.eventBuffer.clear();
     this.emit({ type: "aborted" });
   }
@@ -570,7 +599,7 @@ export class CodebuddyAgent {
     }
     this.turnActive = false;
     this.turnRevision += 1;
-    this.clearGuidanceTimeout();
+    this.rejectPendingSteers("会话已关闭");
     const resolve = this.compactResolve;
     this.compactResolve = null;
     if (resolve) {
@@ -584,13 +613,14 @@ export class CodebuddyAgent {
   private resetTurnState(): void {
     this.turnKind = "chat";
     this.streamedText = false;
+    this.sawAssistantText = false;
     this.thinkingOpen = false;
     this.thinkingStreamed = false;
     this.usageReported = false;
     this.contextReported = false;
     this.resultSeen = false;
     this.pendingGuidance = 0;
-    this.clearGuidanceTimeout();
+    this.rejectPendingSteers("回合已重置");
     this.clearBackgroundSettleTimer();
     this.planSteps = [];
     this.taskToolIds.clear();
@@ -680,7 +710,7 @@ export class CodebuddyAgent {
     try {
       proc.stdin?.write(prompt);
       // stream-json 输入下 CLI 会在 result 后继续等输入：普通回合保持 stdin 打开，
-      // 让 sendGuidance 能追加消息；/compact 用 text 输入，必须立即关闭。
+      // 让后台任务的自动回合和运行中 steer 能接上；/compact 用 text 输入，必须立即关闭。
       if (!keepStdinOpen) proc.stdin?.end();
     } catch {
       // stdin 关闭意味着进程已经退出，close 分支会收尾。
@@ -797,7 +827,8 @@ export class CodebuddyAgent {
 
   private buildArgs(options: AgentSendOptions = {}, _hasImages = false, allowSystemPrompt = true): string[] {
     const args = ["-p", "--output-format", "stream-json", "--include-partial-messages"];
-    // 统一走 stream-json 输入：运行中可以用 sendGuidance 往同一个进程追加消息。
+    // 统一走 stream-json 输入：普通回合是 user message，多轮靠 --resume；
+    // 运行中插话走 control_request/steer，因此 stdin 必须保持打开。
     args.push("--input-format", "stream-json");
     const permission = options.planModeEnabled ? "plan" : mapPermissionMode(options.permissionMode);
     args.push("--permission-mode", permission);
@@ -843,6 +874,11 @@ export class CodebuddyAgent {
       return;
     }
     const type = optionalString(event.type);
+    // steer 请求的应答：和普通回合事件分开处理，不能当成 result。
+    if (type === "control_response") {
+      this.handleControlResponse(event);
+      return;
+    }
     if (this.turnKind === "compact") {
       // `/compact` 只关心边界与最终结果，避免把命令输出误当成助手回复。
       if (type === "system") this.handleSystemEvent(event);
@@ -987,6 +1023,7 @@ export class CodebuddyAgent {
         const text = String(delta.text || "");
         if (text) {
           this.streamedText = true;
+          this.sawAssistantText = true;
           this.emit({ type: "stream_delta", delta: text });
         }
         return;
@@ -1007,7 +1044,7 @@ export class CodebuddyAgent {
     }
   }
 
-  /** 引导追加的新一轮响应到来时，重新开一个气泡（上一轮 result 已经收过 stream_end）。 */
+  /** result 之后出现新一轮响应时，重新开一个气泡（上一轮 result 已经收过 stream_end）。 */
   private ensureMidTurnStreamStart(): void {
     if (!this.resultSeen) return;
     this.clearBackgroundSettleTimer();
@@ -1190,7 +1227,8 @@ export class CodebuddyAgent {
     this.clearBackgroundSettleTimer();
     this.backgroundSettleTimer = setTimeout(() => {
       this.backgroundSettleTimer = null;
-      if (!this.turnActive || this.hasRunningBackgroundSubagents()) return;
+      // 还有插话排在 CLI 队列里时不能关 stdin，否则会把刚写入的引导截断。
+      if (!this.turnActive || this.hasRunningBackgroundSubagents() || this.pendingGuidance > 0) return;
       this.closeStdin();
     }, 2_000);
     this.backgroundSettleTimer.unref?.();
@@ -1245,9 +1283,13 @@ export class CodebuddyAgent {
     this.resultSeen = true;
     this.closeStdin();
     // CLI 可能仍在等批准结果而不退出；给一点时间后强制结束。
+    // 必须记下当前 revision：close 可能很快到达并结束本回合，用户随后发的新
+    // 回合会被这个计时器误杀——只杀「发起 ExitPlanMode 的那个回合」。
+    const revision = this.turnRevision;
     setTimeout(() => {
+      if (revision !== this.turnRevision) return;
       if (this.turnActive) this.killProcess();
-    }, 3000).unref?.();
+    }, 5_000).unref?.();
   }
 
   private emitPlanSteps(): void {
@@ -1265,6 +1307,7 @@ export class CodebuddyAgent {
       const blockType = optionalString(block.type);
       if (blockType === "text") {
         const text = String(block.text || "");
+        if (text) this.sawAssistantText = true;
         // 流式已经发过就不重复整段文本。
         if (text && !this.streamedText) this.emit({ type: "stream_delta", delta: text });
         continue;
@@ -1391,18 +1434,7 @@ export class CodebuddyAgent {
     this.resultSeen = true;
     // 压缩后 CLI 正常给了 result：说明它自己接上了，不需要再续跑。
     this.autoCompactedDuringTurn = false;
-    if (this.pendingGuidance > 0) {
-      // 这条 result 属于引导追加之前的回合：收掉当前气泡，但保持进程和 stdin 打开，
-      // 追加的消息会产生新的 assistant + result，由那一条 result 负责收尾。
-      this.pendingGuidance -= 1;
-      this.emit({ type: "stream_end" });
-      this.streamedText = false;
-      this.thinkingOpen = false;
-      this.thinkingStreamed = false;
-      this.usageReported = false;
-      this.contextReported = false;
-      return;
-    }
+    // steer 是注入当前 run 的，不会额外产生 result；这里正常收尾即可。
     // 没有等待中的引导：关闭 stdin 让 CLI 退出，由 close 统一收尾。
     // 但如果还有后台子任务，先保持进程：CLI 完成时会注入通知并自动继续。
     if (this.hasRunningBackgroundSubagents()) {
@@ -1449,27 +1481,57 @@ export class CodebuddyAgent {
     }
   }
 
-  private clearGuidanceTimeout(): void {
-    if (!this.guidanceTimeout) return;
-    clearTimeout(this.guidanceTimeout);
-    this.guidanceTimeout = null;
+  /**
+   * CLI 对 client → server 的 control_request 的应答。
+   *
+   * steer 应答形如：
+   *   { type:"control_response", response:{ subtype:"success", request_id, response:{ steered:true } } }
+   * 失败时 response.subtype === "error"。只处理自己发出去的 request_id，
+   * CLI 发起的其它控制请求（权限/钩子等）保持忽略。
+   */
+  private handleControlResponse(event: UnknownRecord): void {
+    const response = asRecord(event.response);
+    const requestId = optionalString(response.request_id);
+    if (!requestId) return;
+    const pending = this.pendingSteers.get(requestId);
+    if (!pending) return;
+    this.pendingSteers.delete(requestId);
+    clearTimeout(pending.timer);
+    if (response.subtype === "error") {
+      pending.reject(new Error(describeError(response.error) || "CodeBuddy 插话失败"));
+      return;
+    }
+    const result = asRecord(response.response);
+    pending.resolve({
+      steered: result.steered === true,
+      ...(optionalString(result.reason) ? { reason: String(result.reason) } : {}),
+      ...(optionalString(result.ownerRequestId) ? { ownerRequestId: String(result.ownerRequestId) } : {}),
+    });
+  }
+
+  /** 回合结束/取消时唤醒还在等 control_response 的 steer，避免调用方永久挂起。 */
+  private rejectPendingSteers(reason: string): void {
+    if (this.pendingSteers.size === 0) return;
+    const pending = [...this.pendingSteers.values()];
+    this.pendingSteers.clear();
+    for (const entry of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
   }
 
   /**
-   * 运行中往当前 CLI 进程追加一条用户消息（Hpp 的“引导/插入对话”）。
+   * 运行中插话（steer）。
    *
-   * CLI 的 stream-json 输入支持多轮：追加的消息会在当前响应 result 之后被处理，
-   * 产生新的 assistant + result。最后一条 result 到达时 Hpp 才关闭 stdin。
+   * CodeBuddy 的 stream-json 输入支持 `control_request` / `subtype:"steer"`，
+   * 会在当前 run 的下一个安全边界把消息注入模型上下文；普通的 `type:"user"`
+   * 消息则会被当成新会话并行执行，不能用于插话。
    */
   async sendGuidance(
     message: string,
     images?: AgentImagePayload,
-    _options?: AgentSendOptions,
+    options?: AgentSendOptions,
   ): Promise<{ guidanceId: string }> {
-    // result 已经到达且没有后台任务等待收尾：模型不再接受本回合的追加输入。
-    // 此时写入的 guidance 会被 closeStdin 截断，CLI 侧报 "connection closed
-    // prematurely" 并直接退出。让渲染层把这条消息放回队列、用新回合发送。
-    // 后台任务还在跑时进程会继续存活并自动拉起后续回合，仍允许插话。
     if (this.turnKind !== "chat" || !this.turnActive || !this.proc) {
       throw new Error("SESSION_NOT_RUNNING");
     }
@@ -1479,36 +1541,68 @@ export class CodebuddyAgent {
     const stdin = this.proc.stdin;
     if (!stdin || stdin.writableEnded || stdin.destroyed) throw new Error("SESSION_NOT_RUNNING");
 
-    const guidanceId = `codebuddy-guidance-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const input = buildStreamJsonUserMessage(message, normalizeImagePayload(images));
-    try {
-      stdin.write(input);
-    } catch (error) {
-      throw new Error(`写入引导消息失败：${error instanceof Error ? error.message : String(error)}`);
-    }
+    // 锁定当前回合：等待 control_response 期间用户可能 abort / 发下一条消息，
+    // 旧插话的 finally 不能去减新回合的计数或关闭新回合的 stdin。
+    const revision = this.turnRevision;
+    const guidanceId = `hpp-steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const payload = {
+      type: "control_request",
+      request_id: guidanceId,
+      request: {
+        subtype: "steer",
+        ...(this._sessionFilePath ? { session_id: this._sessionFilePath } : {}),
+        content_blocks: buildStreamJsonContent(message, normalizeImagePayload(images)),
+        ...(options?.clientMessageId ? { client_user_message_id: options.clientMessageId } : {}),
+      },
+    };
+
     this.pendingGuidance += 1;
-    // 引导已经进来了：取消 result 后挂起的关闭，否则 CLI 会先看到 EOF。
-    // 后台子任务结束后的 2s 收尾也要取消，新消息会让进程继续工作。
+    // 写入/等待应答期间不能关闭 stdin：否则 CLI 会先读到 EOF，steer 被截断。
     this.clearPendingClose();
     this.clearBackgroundSettleTimer();
-    // 告诉渲染层这条引导已经交付给 CLI，否则队列项会一直停在“等待插入”，
-    // 要等 GUIDANCE_CONFIRM_TIMEOUT_MS 兜底才确认（本机已经能复现这种卡顿）。
+    try {
+      stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch (error) {
+      if (revision === this.turnRevision) this.pendingGuidance = Math.max(0, this.pendingGuidance - 1);
+      throw new Error(`写入插话失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    const settled = new Promise<{ steered: boolean; reason?: string; ownerRequestId?: string }>(
+      (resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingSteers.delete(guidanceId);
+          reject(new Error("GUIDANCE_TIMEOUT"));
+        }, STEER_RESPONSE_TIMEOUT_MS);
+        timer.unref?.();
+        this.pendingSteers.set(guidanceId, { resolve, reject, timer });
+      },
+    );
+
+    let result: { steered: boolean; reason?: string; ownerRequestId?: string };
+    try {
+      result = await settled;
+    } finally {
+      if (revision === this.turnRevision) {
+        this.pendingGuidance = Math.max(0, this.pendingGuidance - 1);
+        // result 可能已经先到（等待应答期间回合结束）：补一次收尾调度。
+        // 失败分支也要补，否则 150ms 的关闭窗口会因为 pendingGuidance>0 提前
+        // return，最后没有人再关 stdin。
+        if (this.resultSeen && !this.hasRunningBackgroundSubagents() && this.pendingGuidance === 0) {
+          this.scheduleCloseStdin(revision);
+        }
+      }
+    }
+    if (!result.steered) {
+      if (result.reason === "idle") throw new Error("SESSION_NOT_RUNNING");
+      throw new Error(`GUIDANCE_REJECTED: ${result.reason || "unknown"}`);
+    }
+    // CLI 已经接受并会在下一个安全边界注入；渲染层确认这条插话。
     this.emit({ type: "guidance_response_started" });
-    this.clearGuidanceTimeout();
-    this.guidanceTimeout = setTimeout(() => {
-      this.guidanceTimeout = null;
-      if (this.pendingGuidance <= 0) return;
-      // CLI 没给追加消息任何结果：杀掉进程并结束回合，不能让会话一直占用。
-      this.pendingGuidance = 0;
-      this.killProcess();
-    }, 60_000);
-    this.guidanceTimeout.unref?.();
     return { guidanceId };
   }
 
   async cancelGuidance(_guidanceId: string): Promise<{ cancelled: boolean; reason?: string }> {
-    // 消息已经写进 stdin，CLI 侧没有撤回接口。
-    return { cancelled: false, reason: "CodeBuddy 引导消息已发出，无法撤回。" };
+    return { cancelled: false, reason: "CodeBuddy 插话已进入当前回合，无法撤回。" };
   }
 
   private emitUsage(usage: UnknownRecord): void {
@@ -1551,7 +1645,10 @@ export class CodebuddyAgent {
       }
       return;
     }
-    if (!this.resultSeen) {
+    // CLI 以 0 退出且正文已经输出过：协议层少了 result，但回合实质完成。
+    // 不再弹“提前退出”，否则正常回答后面会永远挂一条红错（旧版本常见误报）。
+    const gracefulWithoutResult = code === 0 && this.sawAssistantText;
+    if (!this.resultSeen && !gracefulWithoutResult) {
       if (this.autoCompactedDuringTurn) {
         // 压缩把 run 中止后 CLI 直接退出：同样走续跑，而不是弹“提前退出”。
         this.requestCompactionResume(revision);
@@ -1685,7 +1782,7 @@ export class CodebuddyAgent {
     this.turnActive = false;
     this.proc = null;
     this.clearBackgroundSettleTimer();
-    this.clearGuidanceTimeout();
+    this.rejectPendingSteers("回合已结束");
     this.emit({ type: "stream_end" });
     this.emit({ type: "agent_end" });
     if (!this.resumePendingAfterCompaction) return;

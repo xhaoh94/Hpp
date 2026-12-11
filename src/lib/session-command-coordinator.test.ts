@@ -495,7 +495,7 @@ describe("SessionCommandCoordinator", () => {
       "继续检查 <file path=\"README.md\" />",
       [{ type: "image", data: "abc", mimeType: "image/png" }],
       "session-one",
-      { planModeEnabled: true, permissionMode: "ask" },
+      { planModeEnabled: true, permissionMode: "ask", clientMessageId: "queued-guidance" },
     );
     const assistant = useChatStore.getState().sessionMessages["session-one"].find((item) => item.id === "assistant-running");
     expect(assistant?.process?.entries).toEqual([]);

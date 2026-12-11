@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
+import { utils } from "ssh2";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const testState = vi.hoisted(() => ({
@@ -153,6 +154,57 @@ describe("目标管理", () => {
 
     const list = await listChannelSyncTargets();
     expect(list).toHaveLength(1);
+  });
+
+  it("保存 SSH 私钥时只落盘密文", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "hpp-sync-key-"));
+    const keyPath = join(dir, "id_rsa");
+    const privateKey = utils.generateKeyPairSync("rsa", { bits: 2048 }).private;
+    await writeFile(keyPath, privateKey, "utf8");
+    try {
+      const created = await saveChannelSyncTarget({
+        host: "10.0.0.9",
+        sshUser: "root",
+        authMethod: "key",
+        privateKeyPath: keyPath,
+        passphrase: "key-pass",
+      });
+      expect(created.success).toBe(true);
+      expect(created.target?.authMethod).toBe("key");
+      expect(created.target?.hasPrivateKey).toBe(true);
+      expect(created.target?.hasPassword).toBe(false);
+      expect(created.target?.privateKeyName).toBe("id_rsa");
+
+      const raw = await readStore();
+      const target = (raw.targets as Array<Record<string, unknown>>)[0];
+      expect(typeof target.encryptedPrivateKey).toBe("string");
+      expect(typeof target.encryptedPassphrase).toBe("string");
+      expect(JSON.stringify(raw)).not.toContain("PRIVATE KEY");
+      expect(JSON.stringify(raw)).not.toContain("key-pass");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("显式要求只用系统安全存储时，不可用就拒绝保存私钥", async () => {
+    testState.encryptionAvailable = false;
+    const dir = await mkdtemp(join(tmpdir(), "hpp-sync-key-"));
+    const keyPath = join(dir, "id_rsa");
+    await writeFile(keyPath, "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n", "utf8");
+    try {
+      const result = await saveChannelSyncTarget({
+        host: "10.0.0.9",
+        sshUser: "root",
+        authMethod: "key",
+        privateKeyPath: keyPath,
+        privateKeyStorage: "system",
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("系统安全存储不可用");
+      expect(await listChannelSyncTargets()).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("显式要求只用系统安全存储时，不可用就拒绝保存密码", async () => {
@@ -640,6 +692,34 @@ describe("探测与部署", () => {
 
     const list = await listChannelSyncTargets();
     expect(list[0].hostFingerprint).toBe(probe.hostFingerprint);
+  });
+
+  it("私钥目标用密钥登录并记录指纹", async () => {
+    const nas = await startFakeNas({ exec: defaultExecHandler(), acceptPublicKey: true });
+    const dir = await mkdtemp(join(tmpdir(), "hpp-sync-key-"));
+    const keyPath = join(dir, "id_rsa");
+    await writeFile(keyPath, utils.generateKeyPairSync("rsa", { bits: 2048 }).private, "utf8");
+    try {
+      const created = await saveChannelSyncTarget({
+        host: "127.0.0.1",
+        sshPort: nas.port,
+        sshUser: "tester",
+        authMethod: "key",
+        privateKeyPath: keyPath,
+        servicePort: 18787,
+      });
+      expect(created.success).toBe(true);
+      expect(created.target?.hasPrivateKey).toBe(true);
+
+      const probe = await probeChannelSyncTargetById(created.target!.id);
+      expect(probe.success).toBe(true);
+      expect(probe.hostFingerprint).toBeTruthy();
+
+      const list = await listChannelSyncTargets();
+      expect(list[0].hostFingerprint).toBe(probe.hostFingerprint);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("没有保存密码时探测要求输入", async () => {

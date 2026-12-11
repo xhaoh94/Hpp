@@ -7,6 +7,7 @@ import {
   CloudUpload,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   Pencil,
   Plus,
@@ -24,6 +25,8 @@ import {
   countChannelSyncProviders,
   describeChannelSyncTargetStatus,
   formatChannelSyncTimestamp,
+  type ChannelSyncAuthMethod,
+  type ChannelSyncCredentialOverride,
 } from "@shared/channel-sync";
 import type {
   ChannelSyncProbeResult,
@@ -64,9 +67,17 @@ type EditorState = {
   host: string;
   sshPort: string;
   sshUser: string;
+  authMethod: ChannelSyncAuthMethod;
   password: string;
   /** 勾选后密码不落盘，只在本次测试 / 部署时使用。 */
   keepPasswordSessionOnly: boolean;
+  /** 新选择的私钥路径；已保存的私钥只展示文件名，不回填路径。 */
+  privateKeyPath: string;
+  privateKeyName: string;
+  hasPrivateKey: boolean;
+  passphrase: string;
+  /** 勾选后私钥不落盘，只在本次测试 / 部署时使用。 */
+  keepPrivateKeySessionOnly: boolean;
   servicePort: string;
   deployPath: string;
   image: string;
@@ -83,8 +94,14 @@ const emptyEditor = (): EditorState => ({
   host: "",
   sshPort: "22",
   sshUser: "root",
+  authMethod: "password",
   password: "",
   keepPasswordSessionOnly: false,
+  privateKeyPath: "",
+  privateKeyName: "",
+  hasPrivateKey: false,
+  passphrase: "",
+  keepPrivateKeySessionOnly: false,
   servicePort: String(CHANNEL_SYNC_DEFAULT_PORT),
   deployPath: CHANNEL_SYNC_DEFAULT_DEPLOY_PATH,
   image: CHANNEL_SYNC_DEFAULT_IMAGE,
@@ -104,10 +121,24 @@ function editorFromTarget(target: ChannelSyncTargetView): EditorState {
     host: target.host,
     sshPort: String(target.sshPort),
     sshUser: target.sshUser,
+    authMethod: target.authMethod || "password",
+    privateKeyName: target.privateKeyName || "",
+    hasPrivateKey: target.hasPrivateKey,
     servicePort: String(target.servicePort),
     deployPath: target.deployPath,
     image: target.image,
   };
+}
+
+/** 临时凭证只传用户本次填写/选择的内容；已保存的值由主进程自己取。 */
+function credentialOverrideFor(editor: EditorState): ChannelSyncCredentialOverride | undefined {
+  const override: ChannelSyncCredentialOverride = {};
+  if (editor.password.trim()) override.password = editor.password;
+  if (editor.authMethod === "key") {
+    if (editor.privateKeyPath.trim()) override.privateKeyPath = editor.privateKeyPath.trim();
+    if (editor.passphrase) override.passphrase = editor.passphrase;
+  }
+  return Object.keys(override).length > 0 ? override : undefined;
 }
 
 function statusClass(status: ChannelSyncTargetView["lastStatus"]): string {
@@ -144,6 +175,9 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
   const [secretStorage, setSecretStorage] = useState<ChannelSyncSecretStorageStatus | null>(null);
   const [undeployTarget, setUndeployTarget] = useState<ChannelSyncTargetView | null>(null);
   const [undeployPassword, setUndeployPassword] = useState("");
+  const [undeployPrivateKeyPath, setUndeployPrivateKeyPath] = useState("");
+  const [undeployPrivateKeyName, setUndeployPrivateKeyName] = useState("");
+  const [undeployPassphrase, setUndeployPassphrase] = useState("");
   const [undeployRemoveData, setUndeployRemoveData] = useState(false);
   const [undeployError, setUndeployError] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -205,12 +239,12 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
   }, []);
 
   const runDeploy = useCallback(
-    async (targetId: string, password?: string) => {
+    async (targetId: string, override?: ChannelSyncCredentialOverride) => {
       setBusyId(`deploy:${targetId}`);
       setNotice(null);
       setDeploySession({ targetId, running: true, phase: "connecting", logs: ["开始部署…"] });
       try {
-        const result = await window.electronAPI.channelSyncDeployTarget(targetId, password);
+        const result = await window.electronAPI.channelSyncDeployTarget(targetId, override);
         setDeploySession((current) =>
           current && current.targetId === targetId ? { ...current, running: false } : current,
         );
@@ -242,12 +276,28 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
     [refresh],
   );
 
+  const handlePickPrivateKey = useCallback(async () => {
+    const picked = await window.electronAPI.channelSyncPickPrivateKey();
+    if (!picked) return;
+    setEditor((current) => current
+      ? { ...current, privateKeyPath: picked.path, privateKeyName: picked.name }
+      : current);
+  }, []);
+
+  const handlePickUndeployPrivateKey = useCallback(async () => {
+    const picked = await window.electronAPI.channelSyncPickPrivateKey();
+    if (!picked) return;
+    setUndeployPrivateKeyPath(picked.path);
+    setUndeployPrivateKeyName(picked.name);
+  }, []);
+
   const handleDeploy = useCallback(
     async (target: ChannelSyncTargetView) => {
-      if (!target.hasPassword) {
+      const hasSshCredential = target.authMethod === "key" ? target.hasPrivateKey : target.hasPassword;
+      if (!hasSshCredential) {
         setShowPassword(false);
         setEditor(editorFromTarget(target));
-        setNotice({ text: "这个目标还没有保存 SSH 密码，先填写再部署。" });
+        setNotice({ text: "这个目标还没有保存 SSH 凭证，先填写密码或选择私钥再部署。" });
         return;
       }
       await runDeploy(target.id);
@@ -260,10 +310,7 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
       setBusyId(`check:${target.id}`);
       setNotice(null);
       try {
-        const result = await window.electronAPI.channelSyncCheckTarget(
-          target.id,
-          target.hasPassword ? undefined : "",
-        );
+        const result = await window.electronAPI.channelSyncCheckTarget(target.id);
         await refresh();
         if (result.success) {
           showFloatingToastMessage(
@@ -322,6 +369,8 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
     try {
       const result = await window.electronAPI.channelSyncUndeployTarget(target.id, {
         ...(undeployPassword ? { password: undeployPassword } : {}),
+        ...(undeployPrivateKeyPath ? { privateKeyPath: undeployPrivateKeyPath } : {}),
+        ...(undeployPassphrase ? { passphrase: undeployPassphrase } : {}),
         removeData: undeployRemoveData,
       });
       if (!result.success) {
@@ -331,6 +380,9 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
       await refresh();
       setUndeployTarget(null);
       setUndeployPassword("");
+      setUndeployPrivateKeyPath("");
+      setUndeployPrivateKeyName("");
+      setUndeployPassphrase("");
       showFloatingToastMessage(
         undeployRemoveData
           ? "已删除容器和部署目录"
@@ -340,7 +392,7 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
     } finally {
       setBusyId("");
     }
-  }, [undeployPassword, undeployRemoveData, undeployTarget, refresh]);
+  }, [undeployPassword, undeployPrivateKeyPath, undeployPassphrase, undeployRemoveData, undeployTarget, refresh]);
 
   const handleTrustFingerprint = useCallback(
     async (target: ChannelSyncTargetView) => {
@@ -421,19 +473,26 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
 
   const persistEditor = useCallback(async (): Promise<string | null> => {
     if (!editor) return null;
-    // 默认与系统安全存储行为一致：密码直接交给主进程加密落盘。
-    // 勾选「本次不保存」时才跳过，密码只留在内存里供本次测试 / 部署使用。
+    // 默认与系统安全存储行为一致：密码/私钥直接交给主进程加密落盘。
+    // 勾选「本次不保存」时才跳过，凭证只留在内存里供本次测试 / 部署使用。
+    const isKey = editor.authMethod === "key";
     const includePassword = !!editor.password && !editor.keepPasswordSessionOnly;
+    const includePrivateKey = isKey && !editor.keepPrivateKeySessionOnly && !!editor.privateKeyPath.trim();
+    const includePassphrase = isKey && !editor.keepPrivateKeySessionOnly && !!editor.passphrase;
     const input: ChannelSyncTargetInput = {
       ...(editor.targetId ? { id: editor.targetId } : {}),
       name: editor.name.trim() || editor.host.trim(),
       host: editor.host.trim(),
       sshPort: Number(editor.sshPort),
       sshUser: editor.sshUser.trim(),
+      authMethod: editor.authMethod,
       servicePort: Number(editor.servicePort),
       deployPath: editor.deployPath.trim(),
       image: editor.image.trim(),
       ...(includePassword ? { password: editor.password } : {}),
+      ...(includePrivateKey ? { privateKeyPath: editor.privateKeyPath.trim() } : {}),
+      ...(includePassphrase ? { passphrase: editor.passphrase } : {}),
+      ...(isKey && editor.keepPrivateKeySessionOnly ? { keepPrivateKeySessionOnly: true } : {}),
     };
     const result = await window.electronAPI.channelSyncSaveTarget(input);
     if (!result.success || !result.target) {
@@ -449,6 +508,10 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
             ...current,
             targetId: current.targetId || savedId,
             hasToken: current.hasToken || !!result.target?.tokenPreview,
+            hasPrivateKey: result.target?.hasPrivateKey === true,
+            privateKeyName: result.target?.privateKeyName || current.privateKeyName,
+            // 已落盘的私钥不再把文件路径留在编辑器里；仅本次使用则保留给部署。
+            privateKeyPath: current.keepPrivateKeySessionOnly ? current.privateKeyPath : "",
           }
         : current,
     );
@@ -464,7 +527,7 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
       if (!targetId) return;
       const probe = await window.electronAPI.channelSyncProbeTarget(
         targetId,
-        editor.password || undefined,
+        credentialOverrideFor(editor),
       );
       setEditor((current) =>
         current
@@ -493,13 +556,19 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
   const handleSave = useCallback(async () => {
     const passwordSessionOnly =
       !!editor?.password.trim() && !!editor?.keepPasswordSessionOnly;
+    const privateKeySessionOnly =
+      editor?.authMethod === "key" && !!editor.keepPrivateKeySessionOnly && !!editor.privateKeyPath;
     setEditor((current) => (current ? { ...current, saving: true, error: "" } : current));
     const targetId = await persistEditor();
     setEditor((current) => (current ? { ...current, saving: false } : current));
     if (targetId) {
       setEditor(null);
       showFloatingToastMessage(
-        passwordSessionOnly ? "目标已保存；密码仅在本次使用" : "目标已保存",
+        privateKeySessionOnly
+          ? "目标已保存；私钥仅在本次使用"
+          : passwordSessionOnly
+            ? "目标已保存；密码仅在本次使用"
+            : "目标已保存",
       );
     }
   }, [persistEditor]);
@@ -515,7 +584,7 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
       }
       const result = await window.electronAPI.channelSyncAdoptTarget(
         targetId,
-        editor.password || undefined,
+        credentialOverrideFor(editor),
       );
       if (!result.success) {
         setEditor((current) =>
@@ -544,8 +613,9 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
     const targetId = await persistEditor();
     setEditor((current) => (current ? { ...current, saving: false } : current));
     if (!targetId) return;
+    const override = editor ? credentialOverrideFor(editor) : undefined;
     setEditor(null);
-    await runDeploy(targetId, editor?.password || undefined);
+    await runDeploy(targetId, override);
   }, [editor, persistEditor, runDeploy]);
 
   const busyAny = busyId !== "";
@@ -726,6 +796,9 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
                                   onClick={() => {
                                     setUndeployTarget(target);
                                     setUndeployPassword("");
+                                    setUndeployPrivateKeyPath("");
+                                    setUndeployPrivateKeyName("");
+                                    setUndeployPassphrase("");
                                     setUndeployRemoveData(false);
                                     setUndeployError("");
                                     setShowUndeployPassword(false);
@@ -950,42 +1023,158 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
                   />
                 </label>
                 <label className="channel-sync-field">
-                  <span>SSH 密码</span>
-                  <div className="channel-sync-password">
-                    <input
-                      type={showPassword ? "text" : "password"}
-                      value={editor.password}
-                      placeholder={
-                        editor.targetId ? "留空表示沿用已保存的密码" : "部署和检查时使用"
-                      }
-                      onChange={(event) =>
-                        setEditor((current) =>
-                          current ? { ...current, password: event.target.value } : current,
-                        )
-                      }
-                      disabled={editor.saving || editor.testing}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                    <button
-                      type="button"
-                      className="channel-sync-eye"
-                      onClick={() => setShowPassword((value) => !value)}
-                      aria-label={showPassword ? "隐藏密码" : "显示密码"}
-                      title={showPassword ? "隐藏密码" : "显示密码"}
-                      tabIndex={-1}
-                    >
-                      {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
-                  <small>
-                    {secretStorage?.available === false
-                      ? editor.keepPasswordSessionOnly
-                        ? "密码只在本次测试 / 部署时使用。"
-                        : "密码用 Hpp 本地密钥加密保存（系统密钥环不可用）。"
-                      : "密码用系统安全存储加密保存，不会写进日志。"}
-                  </small>
+                  <span>认证方式</span>
+                  <select
+                    value={editor.authMethod}
+                    onChange={(event) => {
+                      const nextAuth = event.target.value as ChannelSyncAuthMethod;
+                      setEditor((current) =>
+                        current
+                          ? {
+                              ...current,
+                              authMethod: nextAuth,
+                              password: "",
+                              keepPasswordSessionOnly: false,
+                              privateKeyPath: "",
+                              passphrase: "",
+                              keepPrivateKeySessionOnly: false,
+                            }
+                          : current,
+                      );
+                    }}
+                    disabled={editor.saving || editor.testing}
+                  >
+                    <option value="password">SSH 密码</option>
+                    <option value="key">SSH 私钥</option>
+                  </select>
                 </label>
+                {editor.authMethod === "password" ? (
+                  <label className="channel-sync-field">
+                    <span>SSH 密码</span>
+                    <div className="channel-sync-password">
+                      <input
+                        type={showPassword ? "text" : "password"}
+                        value={editor.password}
+                        placeholder={
+                          editor.targetId ? "留空表示沿用已保存的密码" : "部署和检查时使用"
+                        }
+                        onChange={(event) =>
+                          setEditor((current) =>
+                            current ? { ...current, password: event.target.value } : current,
+                          )
+                        }
+                        disabled={editor.saving || editor.testing}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      <button
+                        type="button"
+                        className="channel-sync-eye"
+                        onClick={() => setShowPassword((value) => !value)}
+                        aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                        title={showPassword ? "隐藏密码" : "显示密码"}
+                        tabIndex={-1}
+                      >
+                        {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                  </label>
+                ) : (
+                  <>
+                    <label className="channel-sync-field">
+                      <span>SSH 私钥</span>
+                      <div className="channel-sync-password">
+                        <input
+                          type="text"
+                          value={
+                            editor.privateKeyPath
+                              ? editor.privateKeyName || editor.privateKeyPath
+                              : editor.hasPrivateKey
+                                ? editor.privateKeyName || "已保存私钥"
+                                : ""
+                          }
+                          placeholder="选择 OpenSSH / PEM 私钥文件"
+                          readOnly
+                          disabled={editor.saving || editor.testing}
+                        />
+                        <button
+                          type="button"
+                          className="channel-sync-eye"
+                          onClick={() => void handlePickPrivateKey()}
+                          title="选择私钥文件"
+                          aria-label="选择私钥文件"
+                          tabIndex={-1}
+                        >
+                          <KeyRound size={14} />
+                        </button>
+                      </div>
+                    </label>
+                    <label className="channel-sync-field">
+                      <span>私钥 passphrase（可选）</span>
+                      <input
+                        type="password"
+                        value={editor.passphrase}
+                        placeholder={
+                          editor.hasPrivateKey ? "留空表示沿用已保存的值" : "私钥没有加密时留空"
+                        }
+                        onChange={(event) =>
+                          setEditor((current) =>
+                            current ? { ...current, passphrase: event.target.value } : current,
+                          )
+                        }
+                        disabled={editor.saving || editor.testing}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </label>
+                    <label className="channel-sync-field">
+                      <span>sudo 密码（可选）</span>
+                      <div className="channel-sync-password">
+                        <input
+                          type={showPassword ? "text" : "password"}
+                          value={editor.password}
+                          placeholder={editor.targetId ? "留空表示沿用已保存的值" : "非 NOPASSWD 时填写"}
+                          onChange={(event) =>
+                            setEditor((current) =>
+                              current ? { ...current, password: event.target.value } : current,
+                            )
+                          }
+                          disabled={editor.saving || editor.testing}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                        <button
+                          type="button"
+                          className="channel-sync-eye"
+                          onClick={() => setShowPassword((value) => !value)}
+                          aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                          title={showPassword ? "隐藏密码" : "显示密码"}
+                          tabIndex={-1}
+                        >
+                          {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+                    </label>
+                    <div className="channel-sync-field channel-sync-field-wide">
+                      <span>私钥保存</span>
+                      <label className="channel-sync-session-password">
+                        <input
+                          type="checkbox"
+                          checked={editor.keepPrivateKeySessionOnly}
+                          onChange={(event) =>
+                            setEditor((current) =>
+                              current
+                                ? { ...current, keepPrivateKeySessionOnly: event.target.checked }
+                                : current,
+                            )
+                          }
+                          disabled={editor.saving || editor.testing}
+                        />
+                        本次不保存私钥
+                      </label>
+                    </div>
+                  </>
+                )}
                 <label className="channel-sync-field">
                   <span>服务端口</span>
                   <input
@@ -1036,9 +1225,7 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
                 <div className="channel-sync-secret-notice">
                   <ShieldAlert size={14} />
                   <div className="channel-sync-secret-notice-body">
-                    <span>
-                      系统安全存储不可用，使用本地密钥加密保存。
-                    </span>
+                    <span>系统安全存储不可用，改用本地密钥。</span>
                     <label className="channel-sync-session-password">
                       <input
                         type="checkbox"
@@ -1052,7 +1239,7 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
                         }
                         disabled={editor.saving || editor.testing}
                       />
-                      本次不保存 SSH 密码（仅用于测试 / 部署）
+                      本次不保存 {editor.authMethod === "key" ? "sudo 密码" : "密码"}
                     </label>
                   </div>
                 </div>
@@ -1200,31 +1387,100 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
                 <div className="status-message error channel-sync-editor-error">{undeployError}</div>
               )}
 
-              {!undeployTarget.hasPassword && (
-                <label className="channel-sync-field">
-                  <span>SSH 密码</span>
-                  <div className="channel-sync-password">
-                    <input
-                      type={showUndeployPassword ? "text" : "password"}
-                      value={undeployPassword}
-                      onChange={(event) => setUndeployPassword(event.target.value)}
-                      placeholder="这个目标还没有保存密码"
-                      disabled={busyId === `undeploy:${undeployTarget.id}`}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                    <button
-                      type="button"
-                      className="channel-sync-eye"
-                      onClick={() => setShowUndeployPassword((value) => !value)}
-                      aria-label={showUndeployPassword ? "隐藏密码" : "显示密码"}
-                      title={showUndeployPassword ? "隐藏密码" : "显示密码"}
-                      tabIndex={-1}
-                    >
-                      {showUndeployPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
-                </label>
+              {undeployTarget.authMethod === "key" ? (
+                <>
+                  {!undeployTarget.hasPrivateKey && (
+                    <>
+                      <label className="channel-sync-field">
+                        <span>SSH 私钥</span>
+                        <div className="channel-sync-password">
+                          <input
+                            type="text"
+                            value={undeployPrivateKeyName || undeployPrivateKeyPath}
+                            placeholder="选择 OpenSSH / PEM 私钥文件"
+                            readOnly
+                            disabled={busyId === `undeploy:${undeployTarget.id}`}
+                          />
+                          <button
+                            type="button"
+                            className="channel-sync-eye"
+                            onClick={() => void handlePickUndeployPrivateKey()}
+                            title="选择私钥文件"
+                            aria-label="选择私钥文件"
+                            tabIndex={-1}
+                          >
+                            <KeyRound size={14} />
+                          </button>
+                        </div>
+                      </label>
+                      <label className="channel-sync-field">
+                        <span>私钥 passphrase（可选）</span>
+                        <input
+                          type="password"
+                          value={undeployPassphrase}
+                          onChange={(event) => setUndeployPassphrase(event.target.value)}
+                          placeholder="私钥没有加密时留空"
+                          disabled={busyId === `undeploy:${undeployTarget.id}`}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                      </label>
+                    </>
+                  )}
+                  {!undeployTarget.hasPassword && (
+                    <label className="channel-sync-field">
+                      <span>sudo 密码（可选）</span>
+                      <div className="channel-sync-password">
+                        <input
+                          type={showUndeployPassword ? "text" : "password"}
+                          value={undeployPassword}
+                          onChange={(event) => setUndeployPassword(event.target.value)}
+                          placeholder="这个目标还没有保存 sudo 密码"
+                          disabled={busyId === `undeploy:${undeployTarget.id}`}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                        <button
+                          type="button"
+                          className="channel-sync-eye"
+                          onClick={() => setShowUndeployPassword((value) => !value)}
+                          aria-label={showUndeployPassword ? "隐藏密码" : "显示密码"}
+                          title={showUndeployPassword ? "隐藏密码" : "显示密码"}
+                          tabIndex={-1}
+                        >
+                          {showUndeployPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+                    </label>
+                  )}
+                </>
+              ) : (
+                !undeployTarget.hasPassword && (
+                  <label className="channel-sync-field">
+                    <span>SSH 密码</span>
+                    <div className="channel-sync-password">
+                      <input
+                        type={showUndeployPassword ? "text" : "password"}
+                        value={undeployPassword}
+                        onChange={(event) => setUndeployPassword(event.target.value)}
+                        placeholder="这个目标还没有保存密码"
+                        disabled={busyId === `undeploy:${undeployTarget.id}`}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      <button
+                        type="button"
+                        className="channel-sync-eye"
+                        onClick={() => setShowUndeployPassword((value) => !value)}
+                        aria-label={showUndeployPassword ? "隐藏密码" : "显示密码"}
+                        title={showUndeployPassword ? "隐藏密码" : "显示密码"}
+                        tabIndex={-1}
+                      >
+                        {showUndeployPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                  </label>
+                )
               )}
             </div>
 

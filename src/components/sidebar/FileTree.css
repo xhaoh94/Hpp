@@ -259,6 +259,12 @@
   background: var(--bg-hover);
 }
 
+.editor-app-menu-separator {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--border-color);
+}
+
 .editor-app-icon {
   width: 20px;
   height: 20px;

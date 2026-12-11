@@ -25,6 +25,8 @@ export const uiText = {
     submitQuestionnaire: "请在上方提交问卷",
     placeholderNormal: "Enter 发送，Ctrl+Enter 插话，Shift+Enter 换行，/ 选择技能",
     placeholderGuide: "Enter 插话，Ctrl+Enter 发送，Shift+Enter 换行，/ 选择技能",
+    placeholderNormalQueue: "Enter 发送，Ctrl+Enter 优先排队，Shift+Enter 换行，/ 选择技能",
+    placeholderGuideQueue: "Enter 优先排队，Ctrl+Enter 发送，Shift+Enter 换行，/ 选择技能",
     sendAnswer: "发送回答",
     queueSend: "加入发送队列",
     send: "发送",
@@ -123,10 +125,16 @@ export const uiText = {
 export const getChatComposerPlaceholder = (
   interactionDisabled: boolean,
   activeQuestionnaire: boolean,
-  sendKey: string
+  sendKey: string,
+  guidanceSupported = true,
 ) => {
   if (interactionDisabled) return uiText.chatComposer.creatingForkWithEllipsis;
   if (activeQuestionnaire) return uiText.chatComposer.submitQuestionnaire;
+  if (!guidanceSupported) {
+    return sendKey === "guide"
+      ? uiText.chatComposer.placeholderGuideQueue
+      : uiText.chatComposer.placeholderNormalQueue;
+  }
   return sendKey === "guide"
     ? uiText.chatComposer.placeholderGuide
     : uiText.chatComposer.placeholderNormal;

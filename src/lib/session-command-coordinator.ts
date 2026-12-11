@@ -1535,7 +1535,12 @@ export async function guideQueuedMessage(sessionId: string, queueItemId: string)
         item.sendContent,
         item.agentImages,
         sessionId,
-        { planModeEnabled: !!item.planModeEnabled, permissionMode: item.permissionMode },
+        {
+          planModeEnabled: !!item.planModeEnabled,
+          permissionMode: item.permissionMode,
+          // 让 CLI 在历史/实时确认/resume 回放里沿用 Hpp 的队列项 id，便于对账。
+          clientMessageId: item.id,
+        },
       );
       // 原生 Compact 明确拒收，不能记成已送达或发送失败。保留原队列项，
       // 等普通发送路径在会话空闲后消费；取消/关闭过的项不要重新创建。

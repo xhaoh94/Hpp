@@ -15,15 +15,20 @@ import {
 /**
  * 渠道配置服务器的 SSH 部署层：连接、环境探测、上传、起容器、状态检查。
  *
- * 这里只做「远端执行」这一件事，不碰本地配置。用户名/密码由上层传入，
- * 密码只在内存里用于 sudo 的 stdin，绝不拼进命令行参数。
+ * 这里只做「远端执行」这一件事，不碰本地配置。密码只在内存里用于 sudo 的
+ * stdin，私钥也只在内存里交给 ssh2，绝不拼进命令行参数。
  */
 
 export interface SshCredential {
   host: string;
   port: number;
   username: string;
-  password: string;
+  /** 密码认证的密码；密钥认证时作为 sudo 密码（可为空）。 */
+  password?: string;
+  /** 私钥内容（OpenSSH / PEM）。 */
+  privateKey?: string | Buffer;
+  /** 私钥 passphrase（可选）。 */
+  passphrase?: string;
 }
 
 export interface ExecResult {
@@ -74,7 +79,7 @@ export function describeSshError(error: unknown): string {
     return "SSH 主机指纹与上次记录不一致，已中止连接。若确实换过机器，请清除该目标的主机指纹后重试。";
   }
   if (lower.includes("all configured authentication methods failed") || lower.includes("permission denied")) {
-    return "SSH 用户名或密码不正确。";
+    return "SSH 用户名或凭证不正确：请确认密码，或检查私钥、passphrase 是否匹配。";
   }
   if (lower.includes("econnrefused")) {
     return "SSH 端口不可达：请确认服务器已开启 SSH、端口填写正确。";
@@ -136,7 +141,13 @@ export async function connectSsh(
       host: credential.host,
       port: credential.port,
       username: credential.username,
-      password: credential.password,
+      // 私钥优先：密钥认证时 password 只用于 sudo，不参与 SSH 认证。
+      ...(credential.privateKey
+        ? {
+          privateKey: credential.privateKey,
+          ...(credential.passphrase ? { passphrase: credential.passphrase } : {}),
+        }
+        : { password: credential.password || "" }),
       readyTimeout: options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS,
       keepaliveInterval: 10_000,
       hostVerifier: (key: Buffer) => {
@@ -297,7 +308,7 @@ export async function probeChannelSyncTarget(
 
     // 普通用户且 sudo 需要密码时，用一次带密码的 sudo 验证能否提权。
     const privileged = await runPrivileged(session, PROBE_PRIVILEGED_SCRIPT(params.image), {
-      password: params.credential.password,
+      password: params.credential.password || "",
       uid,
       timeoutMs: 20_000,
     });
@@ -492,7 +503,7 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
     emitLog(onEvent, logPhase, `Docker: ${values.docker_version || "unknown"}`);
 
     const privileged = await runPrivileged(session, PROBE_PRIVILEGED_SCRIPT(params.image), {
-      password: params.credential.password,
+      password: params.credential.password || "",
       uid,
       timeoutMs: 20_000,
     });
@@ -515,7 +526,7 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
     const prepare = await runPrivileged(
       session,
       `mkdir -p ${shellQuote(`${params.deployPath}/data`)} && chown -R ${uid}:${gid} ${shellQuote(params.deployPath)} && chmod 755 ${shellQuote(params.deployPath)}`,
-      { password: params.credential.password, uid, timeoutMs: 30_000 },
+      { password: params.credential.password || "", uid, timeoutMs: 30_000 },
     );
     if (prepare.code !== 0) {
       return {
@@ -537,7 +548,7 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
     if (!imageExists) {
       emitProgress(onEvent, "pulling", `正在拉取镜像 ${params.image}（首次部署可能需要几分钟）…`);
       const pull = await runPrivileged(session, `docker pull ${shellQuote(params.image)}`, {
-        password: params.credential.password,
+        password: params.credential.password || "",
         uid,
         timeoutMs: PULL_TIMEOUT_MS,
       });
@@ -571,7 +582,7 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
       ].join(" "),
     ].join("\n");
     const run = await runPrivileged(session, runScript, {
-      password: params.credential.password,
+      password: params.credential.password || "",
       uid,
       timeoutMs: START_TIMEOUT_MS,
     });
@@ -593,7 +604,7 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
       const logs = await runPrivileged(
         session,
         `docker logs --tail 20 ${shellQuote(CHANNEL_SYNC_CONTAINER_NAME)} 2>&1 || true`,
-        { password: params.credential.password, uid, timeoutMs: 20_000 },
+        { password: params.credential.password || "", uid, timeoutMs: 20_000 },
       );
       emitLog(onEvent, "verifying", logs.stdout || logs.stderr);
       return {
@@ -735,7 +746,7 @@ export async function undeployChannelSyncService(params: UndeployParams): Promis
     if (!Number.isInteger(uid)) {
       return { success: false, error: "无法读取远端用户信息。" };
     }
-    const privileged = { password: params.credential.password, uid };
+    const privileged = { password: params.credential.password || "", uid };
 
     const exists = await runPrivileged(
       session,

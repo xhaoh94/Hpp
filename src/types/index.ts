@@ -34,8 +34,10 @@ import type {
   ChannelSyncActionResult,
   ChannelSyncBackupResult,
   ChannelSyncCheckResult,
+  ChannelSyncCredentialOverride,
   ChannelSyncDeployEvent,
   ChannelSyncDeployResult,
+  ChannelSyncPrivateKeyPickResult,
   ChannelSyncProbeResult,
   ChannelSyncPullResult,
   ChannelSyncSecretStorageStatus,
@@ -140,11 +142,14 @@ export type {
 
 export type {
   ChannelSyncActionResult,
+  ChannelSyncAuthMethod,
   ChannelSyncBackupResult,
   ChannelSyncCheckResult,
   ChannelSyncConfig,
+  ChannelSyncCredentialOverride,
   ChannelSyncDeployEvent,
   ChannelSyncDeployResult,
+  ChannelSyncPrivateKeyPickResult,
   ChannelSyncProbeResult,
   ChannelSyncPullResult,
   ChannelSyncSecretStorageStatus,
@@ -393,6 +398,7 @@ export interface ElectronAPI {
   /** 用系统默认程序打开文件（HTML/SVG 走默认浏览器渲染）。 */
   openPathInShell: (filePath: string) => Promise<{ success: boolean; error?: string }>;
   openProjectInEditor: (projectPath: string, editorId: string) => Promise<{ success: boolean; error?: string }>;
+  openProjectInTerminal: (projectPath: string) => Promise<{ success: boolean; error?: string }>;
   getEditorIcon: (editorId: string) => Promise<{ iconDataUrl: string | null }>;
   listInstalledEditors: () => Promise<Array<{ id: string; label: string; cliPath: string }>>;
   getPathForFile: (file: File) => string;
@@ -592,15 +598,16 @@ export interface ElectronAPI {
   channelSyncGetStatus: () => Promise<ChannelSyncStatus>;
   channelSyncListTargets: () => Promise<ChannelSyncTargetView[] | undefined>;
   channelSyncGetSecretStorageStatus: () => Promise<ChannelSyncSecretStorageStatus>;
+  channelSyncPickPrivateKey: () => Promise<ChannelSyncPrivateKeyPickResult | null>;
   channelSyncSaveTarget: (input: ChannelSyncTargetInput) => Promise<ChannelSyncTargetActionResult>;
   channelSyncRemoveTarget: (targetId: string) => Promise<ChannelSyncTargetActionResult>;
   channelSyncSetActiveTarget: (targetId: string) => Promise<ChannelSyncTargetActionResult>;
   channelSyncClearFingerprint: (targetId: string) => Promise<ChannelSyncTargetActionResult>;
   channelSyncTest: () => Promise<ChannelSyncTestResult>;
-  channelSyncProbeTarget: (targetId: string, password?: string) => Promise<ChannelSyncProbeResult>;
-  channelSyncCheckTarget: (targetId: string, password?: string) => Promise<ChannelSyncCheckResult>;
-  channelSyncDeployTarget: (targetId: string, password?: string) => Promise<ChannelSyncDeployResult>;
-  channelSyncAdoptTarget: (targetId: string, password?: string) => Promise<ChannelSyncTargetActionResult>;
+  channelSyncProbeTarget: (targetId: string, override?: ChannelSyncCredentialOverride) => Promise<ChannelSyncProbeResult>;
+  channelSyncCheckTarget: (targetId: string, override?: ChannelSyncCredentialOverride) => Promise<ChannelSyncCheckResult>;
+  channelSyncDeployTarget: (targetId: string, override?: ChannelSyncCredentialOverride) => Promise<ChannelSyncDeployResult>;
+  channelSyncAdoptTarget: (targetId: string, override?: ChannelSyncCredentialOverride) => Promise<ChannelSyncTargetActionResult>;
   channelSyncUndeployTarget: (
     targetId: string,
     options?: ChannelSyncUndeployOptions,

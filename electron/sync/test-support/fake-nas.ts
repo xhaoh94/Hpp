@@ -15,6 +15,8 @@ export interface FakeNasOptions {
   onFile?: (path: string, content: string) => void;
   username?: string;
   password?: string;
+  /** 接受任意公钥认证，用于测试 SSH 私钥连接。 */
+  acceptPublicKey?: boolean;
 }
 
 export interface FakeNas {
@@ -43,7 +45,11 @@ export async function startFakeNas(options: FakeNasOptions = {}): Promise<FakeNa
         context.accept();
         return;
       }
-      context.reject(["password"]);
+      if (context.method === "publickey" && options.acceptPublicKey) {
+        context.accept();
+        return;
+      }
+      context.reject(options.acceptPublicKey ? ["password", "publickey"] : ["password"]);
     });
 
     client.on("ready", () => {

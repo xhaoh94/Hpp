@@ -32,7 +32,6 @@ import {
   Clipboard,
   Copy,
   CopyMinus,
-  ExternalLink,
   FolderOpen,
   MessageCirclePlus,
   RefreshCw,
@@ -41,38 +40,6 @@ import "./FileTree.css";
 
 const FilePreview = LazyFilePreview;
 const FILE_EXPLORER_SEARCH_DEBOUNCE_MS = 100;
-
-type InstalledEditor = { id: string; label: string; cliPath: string };
-
-/**
- * 系统「打开方式」菜单风格的应用图标：优先显示从 exe 提取的真实图标，
- * 拿不到时退回按编辑器 id 配色的占位 SVG。
- */
-function EditorAppIcon({ editorId, iconDataUrl }: { editorId: string; iconDataUrl?: string }) {
-  if (iconDataUrl) {
-    return <img className="editor-app-icon" src={iconDataUrl} alt="" aria-hidden="true" />;
-  }
-  const palette: Record<string, { bg: string; fg: string }> = {
-    vscode: { bg: "#007ACC", fg: "#FFFFFF" },
-    vscodium: { bg: "#3AA9D4", fg: "#FFFFFF" },
-    cursor: { bg: "#1E1E1E", fg: "#FFFFFF" },
-    zed: { bg: "#7C6CF0", fg: "#FFFFFF" },
-  };
-  const color = palette[editorId] || { bg: "#5B6472", fg: "#FFFFFF" };
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-      <rect x="1" y="1" width="22" height="22" rx="5" fill={color.bg} />
-      <path
-        d="M9.2 7.4 5.8 12l3.4 4.6M14.8 7.4 18.2 12l-3.4 4.6M13.2 6.6l-2.4 10.8"
-        fill="none"
-        stroke={color.fg}
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
 
 interface FileTreeCommand {
   requestId: number;
@@ -353,12 +320,6 @@ export function FileExplorer() {
   const [treeCommand, setTreeCommand] = useState<FileTreeCommand | null>(null);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [contextMenu, setContextMenu] = useState<FileExplorerContextMenu | null>(null);
-  const [editorMenu, setEditorMenu] = useState<{
-    x: number;
-    y: number;
-    targets: InstalledEditor[];
-    icons: Record<string, string>;
-  } | null>(null);
   const [selectedEntries, setSelectedEntries] = useState<Map<string, FileEntry>>(() => new Map());
   const [selectionAnchorPath, setSelectionAnchorPath] = useState<string | null>(null);
   const rootRequestRef = useRef(0);
@@ -472,38 +433,6 @@ export function FileExplorer() {
     closeContextMenu();
   }, [closeContextMenu]);
 
-  const openEditorMenu = useCallback(async (event: MouseEvent<HTMLButtonElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const x = rect.left;
-    const y = rect.bottom + 4;
-    const targets = await window.electronAPI.listInstalledEditors().catch(() => []);
-    if (targets.length === 0) {
-      showAppAlert("没有检测到已安装的编辑器（VSCode / VSCodium / Cursor / Zed 等）。");
-      return;
-    }
-    // 先把菜单弹出来（图标先用 SVG 兜底），图标异步补齐，不阻塞菜单出现。
-    setEditorMenu({ x, y, targets, icons: {} });
-    void Promise.all(targets.map(async (target) => {
-      const result = await window.electronAPI.getEditorIcon(target.id).catch(() => ({ iconDataUrl: null }));
-      return [target.id, result.iconDataUrl || ""] as const;
-    })).then((entries) => {
-      // 只更新仍然开着的这个菜单，避免用户已关闭后又回填。
-      setEditorMenu((prev) => prev && prev.x === x && prev.y === y
-        ? { ...prev, icons: Object.fromEntries(entries) }
-        : prev);
-    });
-  }, []);
-
-  const openProjectInEditor = useCallback(async (editorId: string) => {
-    setEditorMenu(null);
-    if (!activeWorkspacePath) return;
-    const result = await window.electronAPI.openProjectInEditor(activeWorkspacePath, editorId).catch(() => ({
-      success: false,
-      error: "打开编辑器失败",
-    }));
-    if (!result.success) showAppAlert(result.error || "无法在编辑器中打开项目");
-  }, [activeWorkspacePath]);
-
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => closeContextMenu();
@@ -514,17 +443,6 @@ export function FileExplorer() {
       window.removeEventListener("resize", close);
     };
   }, [closeContextMenu, contextMenu]);
-
-  useEffect(() => {
-    if (!editorMenu) return;
-    const close = () => setEditorMenu(null);
-    window.addEventListener("pointerdown", close);
-    window.addEventListener("resize", close);
-    return () => {
-      window.removeEventListener("pointerdown", close);
-      window.removeEventListener("resize", close);
-    };
-  }, [editorMenu]);
 
   const claimRevealCenter = useCallback((requestId: number) => {
     if (centeredRevealRequestIdRef.current === requestId) return false;
@@ -700,15 +618,6 @@ export function FileExplorer() {
           <div className="file-tree-header-actions">
             <button
               type="button"
-              onClick={(event) => void openEditorMenu(event)}
-              className="file-tree-header-btn"
-              title="在编辑器中打开项目"
-              aria-label="在编辑器中打开项目"
-            >
-              <ExternalLink size={14} strokeWidth={1.9} />
-            </button>
-            <button
-              type="button"
               onClick={collapseAllFolders}
               className="file-tree-header-btn"
               title="收起全部目录"
@@ -805,28 +714,6 @@ export function FileExplorer() {
           <button type="button" onClick={() => void copyPath(contextMenu.entries.map((entry) => entry.path).join("\n"))}><Clipboard size={15} />复制路径</button>
           <button type="button" onClick={() => void copyPath(contextMenu.entries.map((entry) => getRelativeFilePath(entry.path, activeWorkspacePath)).join("\n"))}><Clipboard size={15} />复制相对路径</button>
           <button type="button" onClick={() => void copyName(contextMenu.entries.map((entry) => entry.name).join("\n"))}><Copy size={15} />复制名字</button>
-        </div>,
-        document.body,
-      )}
-      {editorMenu && createPortal(
-        <div
-          className="editor-app-menu"
-          style={{
-            left: Math.min(editorMenu.x, window.innerWidth - 220),
-            top: Math.min(editorMenu.y, window.innerHeight - 44 - editorMenu.targets.length * 40),
-          }}
-          onPointerDown={(event) => event.stopPropagation()}
-        >
-          {editorMenu.targets.map((target) => (
-            <button
-              key={target.id}
-              type="button"
-              onClick={() => void openProjectInEditor(target.id)}
-            >
-              <EditorAppIcon editorId={target.id} iconDataUrl={editorMenu.icons[target.id]} />
-              <span>{target.label}</span>
-            </button>
-          ))}
         </div>,
         document.body,
       )}

@@ -20,6 +20,7 @@ import { startFileWatch, stopFileWatch } from "./file-watchers";
 import { getHppDataDir } from "../utils/hpp-data-dir";
 import { formatFsError } from "./fs-errors";
 import { revealTargetInFileManager } from "./reveal-target";
+import { openInTerminal } from "../utils/open-terminal";
 
 const SEARCH_RESULT_LIMIT = 50;
 const MAX_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024;
@@ -116,6 +117,18 @@ export function registerFileHandlers() {
       if (!info.isFile()) return { success: false, error: `路径不是文件：${targetPath}` };
       const error = await shell.openPath(targetPath);
       return error ? { success: false, error: `无法打开文件：${error}（${targetPath}）` } : { success: true };
+    } catch (error) {
+      return { success: false, error: formatFsError(error, targetPath) };
+    }
+  });
+
+  // 在系统终端打开目录（项目页签顶部的「终端打开」）。
+  ipcMain.handle("fs:openInTerminal", async (_event, targetPath: string) => {
+    if (typeof targetPath !== "string" || !targetPath.trim()) {
+      return { success: false, error: "路径不能为空" };
+    }
+    try {
+      return await openInTerminal(targetPath);
     } catch (error) {
       return { success: false, error: formatFsError(error, targetPath) };
     }

@@ -18,6 +18,12 @@ type MutableCodebuddyAgent = {
   resolveSelectedSkill: (action?: { kind?: string; name?: string }) => unknown;
   proc: { stdin: { write: (text: string) => void; writableEnded: boolean; destroyed: boolean; end: () => void }; exitCode: number | null } | null;
   pendingGuidance: number;
+  _sessionFilePath: string | null;
+  planModeActive: boolean;
+  finishPlanTurn: () => void;
+  scheduleCloseAfterBackground: () => void;
+  rejectPendingSteers: (reason: string) => void;
+  killProcess: () => void;
   stdoutTail: string;
   stderrTail: string;
   resultSeen: boolean;
@@ -543,41 +549,125 @@ describe("CodebuddyAgent skills", () => {
   });
 });
 
-describe("CodebuddyAgent guidance", () => {
-  it("空闲时拒绝引导", async () => {
-    const agent = new CodebuddyAgent("session-one");
-    await expect(agent.sendGuidance("插一句")).rejects.toThrow("SESSION_NOT_RUNNING");
-  });
-
-  it("运行中把引导写入 stdin，但不结束回合", async () => {
+describe("CodebuddyAgent guidance（stream-json steer）", () => {
+  const makeSteerAgent = () => {
     const events: Array<Record<string, unknown>> = [];
     const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
     const writes: string[] = [];
-    const fakeProc = {
-      stdin: {
-        write: (text: string) => { writes.push(text); },
-        writableEnded: false,
-        destroyed: false,
-        end: () => undefined,
-      },
-      exitCode: null,
+    const stdin = {
+      write: vi.fn((text: string) => { writes.push(text); }),
+      writableEnded: false,
+      destroyed: false,
+      end: vi.fn(),
     };
     Object.assign(mutable(agent), {
       turnActive: true,
       turnRevision: 1,
       turnKind: "chat",
-      proc: fakeProc,
+      resultSeen: false,
+      pendingGuidance: 0,
+      _sessionFilePath: "cb-session-1",
+      proc: { stdin, exitCode: null },
+    });
+    return { agent, events, writes, stdin };
+  };
+
+  const steerResponse = (requestId: string, response: Record<string, unknown>) => line({
+    type: "control_response",
+    response: { subtype: "success", request_id: requestId, response },
+  });
+
+  it("用 control_request/steer 注入当前回合，收到 control_response 后确认", async () => {
+    const { agent, events, writes } = makeSteerAgent();
+    const promise = agent.sendGuidance("改为只回复 999", undefined, { clientMessageId: "client-msg-1" });
+
+    expect(writes).toHaveLength(1);
+    const payload = JSON.parse(writes[0]);
+    expect(payload).toMatchObject({
+      type: "control_request",
+      request: {
+        subtype: "steer",
+        session_id: "cb-session-1",
+        content_blocks: [{ type: "text", text: "改为只回复 999" }],
+        client_user_message_id: "client-msg-1",
+      },
     });
 
-    const result = await agent.sendGuidance("改为只回复 999");
+    mutable(agent).handleLine(steerResponse(payload.request_id, {
+      session_id: "cb-session-1",
+      steered: true,
+    }), 1);
 
-    expect(result.guidanceId).toMatch(/^codebuddy-guidance-/);
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toContain("999");
-    expect(mutable(agent).pendingGuidance).toBe(1);
-    expect(mutable(agent).turnActive).toBe(true);
-    // 必须发确认事件，否则渲染层的队列项一直显示“等待插入”。
+    await expect(promise).resolves.toEqual({ guidanceId: payload.request_id });
+    expect(mutable(agent).pendingGuidance).toBe(0);
     expect(events).toContainEqual(expect.objectContaining({ type: "guidance_response_started" }));
+  });
+
+  it("CLI 返回 steered:false/idle 时让队列走新回合", async () => {
+    const { agent, writes } = makeSteerAgent();
+    const promise = agent.sendGuidance("插话");
+    const payload = JSON.parse(writes[0]);
+
+    mutable(agent).handleLine(steerResponse(payload.request_id, { steered: false, reason: "idle" }), 1);
+
+    await expect(promise).rejects.toThrow("SESSION_NOT_RUNNING");
+    expect(mutable(agent).pendingGuidance).toBe(0);
+  });
+
+  it("control_response 报错时拒绝插话", async () => {
+    const { agent, writes } = makeSteerAgent();
+    const promise = agent.sendGuidance("插话");
+    const payload = JSON.parse(writes[0]);
+
+    mutable(agent).handleLine(line({
+      type: "control_response",
+      response: { subtype: "error", request_id: payload.request_id, error: "boom" },
+    }), 1);
+
+    await expect(promise).rejects.toThrow("boom");
+    expect(mutable(agent).pendingGuidance).toBe(0);
+  });
+
+  it("control_response 超时时拒绝插话，不杀进程", async () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, writes } = makeSteerAgent();
+      const promise = agent.sendGuidance("插话");
+      const settled = promise.catch((error) => error);
+
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      const error = await settled;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("GUIDANCE_TIMEOUT");
+      expect(mutable(agent).pendingGuidance).toBe(0);
+      expect(writes).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("旧插话的失败收尾不会影响新回合", async () => {
+    const { agent, writes, stdin } = makeSteerAgent();
+    const promise = agent.sendGuidance("插话");
+    const settled = promise.catch((error) => error);
+    expect(writes).toHaveLength(1);
+
+    // 模拟用户 abort 后立刻开始新回合：新回合有自己的待确认插话。
+    Object.assign(mutable(agent), {
+      turnRevision: 2,
+      pendingGuidance: 1,
+      resultSeen: false,
+      proc: { stdin, exitCode: null },
+    });
+    mutable(agent).rejectPendingSteers("回合已结束");
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("回合已结束");
+    // 旧插话的 finally 不能减新回合的计数，也不能关新回合的 stdin。
+    expect(mutable(agent).pendingGuidance).toBe(1);
+    expect(stdin.end).not.toHaveBeenCalled();
   });
 
   it("取消引导时明确告知无法撤回", async () => {
@@ -738,6 +828,37 @@ describe("CodebuddyAgent 提前退出诊断", () => {
     expect(String(error?.detail)).toContain("code=2");
     expect(String(error?.detail)).toContain("网络连接");
   });
+
+  it("CLI 正常退出且正文已流出时不再误报提前退出", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    startChatTurn(agent);
+
+    mutable(agent).handleLine(line({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "已完成。" }] },
+    }), 1);
+    // 某些 CLI 版本收尾时只退出、不发 result；正文完整时不应弹红错。
+    mutable(agent).handleClose(1, 0);
+
+    expect(events.some((event) => event.type === "process_event" && event.entryType === "error")).toBe(false);
+    expect(events.some((event) => event.type === "agent_end")).toBe(true);
+  });
+
+  it("非 0 退出时即使有正文也保留错误", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    startChatTurn(agent);
+
+    mutable(agent).handleLine(line({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "写了一半。" }] },
+    }), 1);
+    mutable(agent).handleClose(1, 1);
+
+    const error = events.find((event) => event.type === "process_event" && event.entryType === "error");
+    expect(error).toMatchObject({ title: "CodeBuddy CLI 提前退出" });
+  });
 });
 
 describe("CodebuddyAgent 插话与收尾竞态", () => {
@@ -748,7 +869,22 @@ describe("CodebuddyAgent 插话与收尾竞态", () => {
     end: vi.fn(),
   });
 
-  it("result 之后拒绝插话，让队列改走新回合", async () => {
+  const makeGuidanceAgent = () => {
+    const events: Array<Record<string, unknown>> = [];
+    const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+    const stdin = makeStdIn();
+    Object.assign(mutable(agent), {
+      turnActive: true,
+      turnRevision: 1,
+      turnKind: "chat",
+      resultSeen: false,
+      pendingGuidance: 0,
+      proc: { stdin, exitCode: null },
+    });
+    return { agent, events, stdin };
+  };
+
+  it("result 后拒绝插话，让队列改走新回合", async () => {
     const agent = new CodebuddyAgent("session-one");
     Object.assign(mutable(agent), {
       turnActive: true,
@@ -783,6 +919,67 @@ describe("CodebuddyAgent 插话与收尾竞态", () => {
     }
   });
 
+  it("后台任务收尾时仍有插话排队，不关闭 stdin", () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, stdin } = makeGuidanceAgent();
+      Object.assign(mutable(agent), { resultSeen: true, pendingGuidance: 1 });
+
+      mutable(agent).scheduleCloseAfterBackground();
+      vi.advanceTimersByTime(2_000);
+
+      // 2s 兜底不能截断还在 CLI 队列里的插话。
+      expect(stdin.end).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+});
+
+describe("CodebuddyAgent 计划回合超时", () => {
+  const makeStdIn = () => ({
+    write: vi.fn(),
+    writableEnded: false,
+    destroyed: false,
+    end: vi.fn(),
+  });
+
+  it("ExitPlanMode 关 stdin 后，计时器不会误杀下一个回合", () => {
+    vi.useFakeTimers();
+    try {
+      const events: Array<Record<string, unknown>> = [];
+      const agent = new CodebuddyAgent("session-one", (event) => events.push(event as Record<string, unknown>));
+      const killProcess = vi.fn();
+      Object.assign(mutable(agent), {
+        turnActive: true,
+        turnRevision: 1,
+        turnKind: "chat",
+        resultSeen: false,
+        planModeActive: true,
+        proc: { stdin: makeStdIn(), exitCode: null },
+        killProcess,
+      });
+
+      mutable(agent).finishPlanTurn();
+      // CLI 很快退出，回合正常结束。
+      mutable(agent).handleClose(1, 0);
+      expect(events.some((event) => event.type === "agent_end")).toBe(true);
+
+      // 用户立刻发了下一条消息，开始了新回合。
+      Object.assign(mutable(agent), {
+        turnActive: true,
+        resultSeen: false,
+        proc: { stdin: makeStdIn(), exitCode: null },
+      });
+
+      vi.advanceTimersByTime(5_000);
+      // 旧计划回合的强制结束计时器不能杀新回合的进程。
+      expect(killProcess).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("CodebuddyAgent 上下文压缩中断恢复", () => {
