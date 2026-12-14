@@ -85,7 +85,6 @@ import { planUserMessageCode } from "@/lib/user-message-code";
 import { VideoThumbnail } from "@/components/shared/VideoThumbnail";
 import { LazyFilePreview } from "@/components/shared/LazyFilePreview";
 import { AgentConfigModal } from "@/components/sidebar/AgentConfigModal";
-import { ProjectOpenMenu } from "@/components/sidebar/ProjectOpenMenu";
 import { ContextUsageModal } from "./ContextUsageModal";
 import { TokenUsageModal } from "./TokenUsageModal";
 import { formatTokenCount } from "@/lib/token-usage-stats";
@@ -138,6 +137,7 @@ import {
   getOrderedModelProviders,
   getThinkingLevelLabel,
   includeCurrentModel,
+  isSameModel,
   normalizeModelThinkingLevel,
   toContextUsagePrecision,
 } from "@shared/models";
@@ -2562,11 +2562,13 @@ export function ChatPanel({
         && state.compactionPostTurnSessions[activeSessionId] !== false
       : false
   );
-  const activeSessionContextUsage = useChatStore((state) =>
-    activeSessionId ? state.contextUsageBySession[activeSessionId] : undefined
-  );
+  const activeSessionContextUsage = useChatStore((state) => {
+    const usage = activeSessionId ? state.contextUsageBySession[activeSessionId] : undefined;
+    // 切换模型后，旧窗口和旧读数都不能用于当前圆环或阈值换算。
+    return usage?.model && currentModel && !isSameModel(usage.model, currentModel) ? undefined : usage;
+  });
   // 主进程做自动压缩判定要「用量 / 窗口」两个数，而有的后端上报用量时不带窗口。
-  // 界面这边从模型目录已经知道窗口了，同步过去当兜底（后端上报的优先）。
+  // 同步模型目录窗口，让阈值和圆环使用相同的分母。
   const syncedContextWindowRef = useRef("");
   useEffect(() => {
     const contextWindow = currentModel?.contextWindow;
@@ -4116,12 +4118,7 @@ export function ChatPanel({
   };
 
   const contextWindow = activeSessionContextUsage?.contextWindow || currentModel?.contextWindow;
-  const contextUsedTokens = activeSessionContextUsage?.model
-    && currentModel
-    && (activeSessionContextUsage.model.id !== currentModel.id
-      || activeSessionContextUsage.model.provider !== currentModel.provider)
-      ? undefined
-      : activeSessionContextUsage?.usedTokens;
+  const contextUsedTokens = activeSessionContextUsage?.usedTokens;
   const contextUsageRatio = contextWindow && contextUsedTokens !== undefined
     ? Math.min(1, contextUsedTokens / contextWindow)
     : undefined;
@@ -4256,7 +4253,6 @@ export function ChatPanel({
           />
         )}
         <div style={{ flex: 1 }} />
-        {activeWorkspacePath && <ProjectOpenMenu projectPath={activeWorkspacePath} />}
       </div>
 
       {/* Messages */}

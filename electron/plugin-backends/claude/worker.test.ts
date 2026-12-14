@@ -11,6 +11,7 @@ type WorkerMessage = Record<string, unknown>;
 const fakeSDKSource = `
 const persistedSessions = new Set(["history-session"]);
 let subagentReadCount = 0;
+let queryCount = 0;
 
 class FakeQuery {
   constructor(prompt, options) {
@@ -21,6 +22,7 @@ class FakeQuery {
       throw new Error(\`No conversation found with session ID: \${options.resume}\`);
     }
     this.options = options;
+    this.sequence = ++queryCount;
     this.messages = [];
     this.waiters = [];
     this.closed = false;
@@ -113,6 +115,9 @@ class FakeQuery {
         frame("msg-u2", { type: "text", text: "second" }, { input_tokens: 160, cache_read_input_tokens: 40, output_tokens: 20 });
         // 整轮累计（含子 Agent 的消耗）比逐条之和多 100 输入 / 20 输出。
         this.resultUsage = { input_tokens: 400, cache_read_input_tokens: 40, output_tokens: 50 };
+      } else if (text === "threshold") {
+        const details = JSON.stringify([this.options.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, this.sequence, this.options.resume]);
+        this.enqueue({ type: "assistant", uuid: "threshold-" + commandUuid, session_id: this.sessionId, parent_tool_use_id: null, message: { role: "assistant", content: [{ type: "text", text: details }] } });
       } else if (text === "env") {
         const managedProvider = this.options.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST;
         this.enqueue({ type: "assistant", uuid: "assistant-env", session_id: this.sessionId, parent_tool_use_id: null, message: { role: "assistant", content: [{ type: "text", text: managedProvider }] } });
@@ -636,6 +641,19 @@ describe("Claude Agent SDK worker", () => {
         error: "Claude Agent SDK query ended unexpectedly",
       });
     await expect(exited).resolves.toBe(1);
+  });
+
+  it("按阈值变化重建 Claude 查询，同一阈值复用查询，100% 清除覆盖并保留会话", async () => {
+    const worker = await initialize();
+    for (const [index, percent] of [40, 40, 65, 100].entries()) {
+      const id = "pct-" + index;
+      worker.send({ id, type: "prompt", message: "threshold", contextCompactionThreshold: percent });
+      const message = await worker.waitFor((m) => m.type === "message_end" && m.nativeTurnId === "threshold-" + id);
+      await worker.waitFor((m) => m.type === "prompt_done" && m.id === id);
+      expect(JSON.parse(String(message.text))).toEqual([
+        percent === 100 ? null : String(percent), [2, 2, 3, 4][index], index >= 2 ? "new-session" : null,
+      ]);
+    }
   });
 
   it("marks the Hpp provider as host-managed with Claude's boolean flag", async () => {

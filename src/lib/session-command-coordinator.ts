@@ -1054,7 +1054,10 @@ export async function sendMessage(input: {
       const model = getSessionModel(input.sessionId) ||
         (chat.activeSessionId === input.sessionId ? chat.currentModel : null);
       if (model) {
-        const modelResult = await window.electronAPI.agentSetModel(model.provider, model.id, input.sessionId);
+        // 手机端可直接向后台会话发送消息，首轮前不一定有桌面面板同步私有模型窗口。
+        const modelResult = await window.electronAPI.agentSetModel(
+          model.provider, model.id, input.sessionId, model.contextWindow,
+        );
         if (!modelResult.success) throw new Error(modelResult.error || "MODEL_SWITCH_FAILED");
       }
       const storedThinking = getSessionThinking(input.sessionId);

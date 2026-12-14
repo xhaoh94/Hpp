@@ -34,6 +34,11 @@ interface AgentSendOptions {
   permissionMode?: import("../../../shared/agent-permissions").AgentPermissionMode;
   clientMessageId?: string;
   action?: AgentActionInvocation;
+  /** Hpp 当前模型阈值：用 features.async_compaction 下发给 Codex 后台压缩。 */
+  contextCompactionThreshold?: number;
+  /** false 表示阈值只是 Hpp 默认推算，Codex 用自身默认 65%。 */
+  contextCompactionThresholdCustom?: boolean;
+  contextCompactionTokenLimit?: number;
 }
 
 interface AgentInitOptions {
@@ -120,6 +125,7 @@ export class CodexAgent {
   private models: AgentModel[] = [];
   private isAborting = false;
   private compactCommandId: string | null = null;
+  private compactionMode?: "background" | "token-limit";
   private activePromptIds = new Set<string>();
   private initPromise: Promise<void> | null = null;
   private initKey: string | null = null;
@@ -289,6 +295,9 @@ export class CodexAgent {
         permissionMode: options?.permissionMode || "auto",
         hostSystemPrompt: options?.hostSystemPrompt,
         action: options?.action,
+        contextCompactionThreshold: options?.contextCompactionThreshold,
+        contextCompactionThresholdCustom: options?.contextCompactionThresholdCustom,
+        contextCompactionTokenLimit: options?.contextCompactionTokenLimit,
       });
     } catch (error) {
       this.activePromptIds.delete(promptId);
@@ -306,6 +315,10 @@ export class CodexAgent {
     // Those requests are not an active conversation turn and must not keep
     // agent:getSessionState reporting busy after the prompt has completed.
     return !this.isAborting && !this.compactCommandId && this.activePromptIds.size === 0;
+  }
+
+  get nativeCompactionMode() {
+    return this.compactionMode;
   }
 
   async sendGuidance(message: string, images?: AgentImagePayload, options?: AgentSendOptions): Promise<void> {
@@ -491,6 +504,7 @@ export class CodexAgent {
   }
 
   async dispose(): Promise<void> {
+    this.compactionMode = undefined;
     this.initPromise = null;
     this.initKey = null;
     const wasActive = this.activePromptIds.size > 0;
@@ -538,6 +552,8 @@ export class CodexAgent {
 
     switch (record.type) {
       case "ready":
+        this.compactionMode = record.nativeCompactionMode === "background" || record.nativeCompactionMode === "token-limit"
+          ? record.nativeCompactionMode : undefined;
         for (const handler of this.pendingResponses.values()) handler(record);
         this.pendingResponses.clear();
         break;

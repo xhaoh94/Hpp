@@ -1,10 +1,8 @@
 /**
  * 主进程侧的智能压缩触发器。
  *
- * 各家 Agent（pi / claude / codex / opencode）的自动压缩触发点各不相同，
- * 有的能改配置（pi 的 reserveTokens、codex 的 token limit），有的只能重启生效。
- * 这里反过来做：Hpp 自己看用量，到阈值就在回合结束（backend idle）时调一次
- * 各后端已有的 `compact()`，于是四家共用同一套触发逻辑，也不用改任何 CLI 配置。
+ * 优先让后端按原生阈值触发压缩。本控制器统一跟踪各会话的窗口和用量，
+ * 只有本轮未使用原生阈值时才在回合结束后调用一次后端的 `compact()`。
  *
  * 触发必须同时满足三条：
  * 1. 用量读数到达阈值；
@@ -20,18 +18,18 @@
  * 上锁的话，闩锁会被那条「压缩前的历史长度」重新点亮，紧接着的 idle 立刻再压一次。
  *
  * 触发点的兜底仍留在各家 CLI：本控制器只管「提前压」。
- * 默认 100% = 不干预（没配过的模型不自动压缩），需要提前压的由用户按模型显式调低。
+ * 100% 表示不干预。未自定义时，按最新窗口和后端能力解析默认值。
  *
  * 两个时序细节：
  * - 终端事件（尤其手动中断的 aborted）是同步发出的，宿主的 isIdle() 缓存
  *   要等一次异步探测才翻成 true，而且中断之后不会再有 backend_idle。
  *   所以「读数过关但后端还没空闲」时会做有限次数的重试（见 scheduleIdleRetry）。
  * - 比例要「用量 / 窗口」两个数。窗口可能只有渲染层知道（模型目录），
- *   由 setSessionContextWindow() 兜底；后端上报的窗口优先。
+ *   模型目录窗口优先，缺失时使用后端上报的窗口。
  *
  * 阈值按会话生效：agent-manager 解析出「渠道 + 模型」对应的百分比后
  * 通过 setSessionThreshold() 下发，控制器只保存「会话 → 百分比」。
- * 没有会话级配置时退回缺省阈值（旧版全局设置）。
+ * 没有会话级配置时，按后端能力和当前窗口计算默认值。
  */
 import { isAgentTurnContinuationEvidence } from "../../shared/agent-event-lifecycle";
 import {
@@ -44,10 +42,16 @@ export interface ContextCompactionBackend {
   isIdle(): boolean;
   /** 手动压缩；未实现的后端不参与自动压缩。 */
   compact?(): Promise<void>;
+  /**
+   * 本轮由后端执行原生压缩，包括后台和回合内两种方式。
+   * 为 true 时 Hpp 不再在回合结束时同步调用 compact()，避免重复压缩和硬等。
+   */
+  prefersNativeAutoCompaction?: boolean;
 }
 
 export interface ContextCompactionHost {
   getBackend(sessionId: string): ContextCompactionBackend | undefined;
+  getDefaultThreshold?(sessionId: string, contextWindow?: number): number;
   /** 压缩失败时上报（写日志 / 通知界面），不阻断后续判定。 */
   onError?(sessionId: string, message: string): void;
 }
@@ -134,8 +138,20 @@ export class ContextCompactionController {
     if (sessionId) {
       const scoped = this.sessionThresholds.get(sessionId);
       if (typeof scoped === "number") return scoped;
+      // 后端可能到首个 token_usage 才上报窗口。不能把未知窗口时的 100%
+      // 固化为自定义阈值，也不能在读数到来时重置本回合的触发资格。
+      if (this.host.getDefaultThreshold) {
+        return this.host.getDefaultThreshold(sessionId, this.getSessionContextWindow(sessionId));
+      }
     }
     return this.threshold;
+  }
+
+  /** 当前已登记的窗口（模型目录或后端上报），用于换算默认阈值。 */
+  getSessionContextWindow(sessionId?: string): number | undefined {
+    if (!sessionId) return undefined;
+    const contextWindow = this.states.get(sessionId)?.contextWindow;
+    return typeof contextWindow === "number" && contextWindow > 0 ? contextWindow : undefined;
   }
 
   /**
@@ -179,7 +195,7 @@ export class ContextCompactionController {
    * 没有窗口就算不出比例，阈值会静默失效。这里只补「窗口」这一项：
    * 不评估、不触发 —— 触发点仍然只认回合边界或新读数，所以换会话、
    * 打开历史记录都不会因为同步窗口而突然压一次。
-   * 后端自己上报的窗口优先（`handleUsage` 会覆盖这里写入的值）。
+   * 已有模型目录窗口时，`handleUsage` 不会覆盖这个值。
    */
   setSessionContextWindow(sessionId: string, value: unknown): void {
     if (!sessionId) return;
@@ -405,6 +421,8 @@ export class ContextCompactionController {
 
     const backend = this.host.getBackend(sessionId);
     if (!backend?.compact) return;
+    // 本轮已交给原生压缩，回合结束时不再追加手动压缩。
+    if (backend.prefersNativeAutoCompaction === true) return;
     // 必须等回合真正结束：各后端的 compact() 在运行中会抛 SESSION_BUSY。
     if (!backend.isIdle()) {
       // 手动中断（aborted）就是这种时序：终止事件同步发出，宿主那边的空闲

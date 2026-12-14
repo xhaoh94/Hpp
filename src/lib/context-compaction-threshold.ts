@@ -1,33 +1,60 @@
+import { create } from "zustand";
 import {
   CONTEXT_COMPACTION_THRESHOLDS_KEY,
-  DEFAULT_CONTEXT_COMPACTION_THRESHOLD,
   contextCompactionThresholdKey,
   normalizeContextCompactionThreshold,
   normalizeContextCompactionThresholdMap,
+  resolveContextCompactionThreshold,
   type ContextCompactionThresholdModel,
+  type SessionCompactionPolicies,
 } from "@shared/context-compaction-threshold";
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === "object" && !Array.isArray(value);
+type ThresholdState = {
+  // 用户值按渠道和模型共享，原生默认只对已就绪的具体会话有效。
+  thresholds: Record<string, number>;
+  policies: SessionCompactionPolicies;
+};
 
-/**
- * 读某个模型的阈值。
- * 只认「渠道 + 模型」这一条；没有单独配置就是默认 100%（不自动压缩）。
- */
-export async function loadContextCompactionThreshold(
-  model?: ContextCompactionThresholdModel | null,
-): Promise<number> {
-  try {
-    const data = await window.electronAPI.loadData("settings");
-    const general = isRecord(data) ? data.general : undefined;
-    if (!isRecord(general)) return DEFAULT_CONTEXT_COMPACTION_THRESHOLD;
-    const thresholds = normalizeContextCompactionThresholdMap(general[CONTEXT_COMPACTION_THRESHOLDS_KEY]);
-    const key = contextCompactionThresholdKey(model);
-    if (key && thresholds[key] !== undefined) return thresholds[key];
-    return DEFAULT_CONTEXT_COMPACTION_THRESHOLD;
-  } catch {
-    return DEFAULT_CONTEXT_COMPACTION_THRESHOLD;
+export const useCompactionThresholdStore = create<ThresholdState>(() => ({
+  thresholds: {},
+  policies: {},
+}));
+
+export function resolveSessionThreshold(
+  state: ThresholdState,
+  sessionId: string | null | undefined,
+  model: ContextCompactionThresholdModel | null | undefined,
+  contextWindow?: number,
+): number {
+  return resolveContextCompactionThreshold(
+    state.thresholds, model, contextWindow, sessionId ? state.policies[sessionId] : undefined,
+  );
+}
+
+/** 先订阅再取快照，避免重载后的首次查询覆盖刚刚就绪的后端。 */
+export function subscribeCompactionPolicies() {
+  // 开发期仅热更新渲染层时，旧 preload 还没有这组接口。
+  if (!window.electronAPI.onCompactionPolicies || !window.electronAPI.agentGetCompactionPolicies) {
+    return () => {};
   }
+  let stale = false;
+  const unsubscribe = window.electronAPI.onCompactionPolicies((policies) => {
+    stale = true;
+    useCompactionThresholdStore.setState({ policies });
+  });
+  void window.electronAPI.agentGetCompactionPolicies().then((policies) => {
+    if (!stale) useCompactionThresholdStore.setState({ policies });
+  }).catch(() => undefined);
+  return () => {
+    stale = true;
+    unsubscribe();
+  };
+}
+
+/** 读盘期间可能已有新值落地，已保存的键优先。 */
+export function cacheContextCompactionThresholds(general: Record<string, unknown>) {
+  const loaded = normalizeContextCompactionThresholdMap(general[CONTEXT_COMPACTION_THRESHOLDS_KEY]);
+  useCompactionThresholdStore.setState(({ thresholds }) => ({ thresholds: { ...loaded, ...thresholds } }));
 }
 
 /**
@@ -44,12 +71,13 @@ export async function saveContextCompactionThreshold(
 ): Promise<void> {
   const normalized = normalizeContextCompactionThreshold(percent);
   const key = contextCompactionThresholdKey(model);
-  try {
-    await window.electronAPI.agentSetCompactionThreshold?.(normalized, {
-      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
-      ...(key && model ? { model: { provider: model.provider, id: model.id } } : {}),
-    });
-  } catch {
-    // 落盘失败由主进程记日志；界面已显示新值，下次拖动会再写一次。
-  }
+  if (!key || !model) throw new Error("缺少渠道与模型，无法保存压缩阈值。");
+  const result = await window.electronAPI.agentSetCompactionThreshold?.(normalized, {
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+    model: { provider: model.provider, id: model.id },
+  });
+  if (!result?.success) throw new Error(result?.error || "保存压缩阈值失败");
+  useCompactionThresholdStore.setState(({ thresholds }) => ({
+    thresholds: { ...thresholds, [key]: normalized },
+  }));
 }

@@ -253,6 +253,9 @@ const methods = {
   async backendCall({ backendId, method, args = [] }) {
     const backend = backends.get(backendId);
     if (!backend) throw new Error(`Unknown plugin backend: ${backendId}`);
+    if (method === "nativeCompactionMode") {
+      return backend.nativeCompactionMode ?? (backend.prefersNativeAutoCompaction === true ? "inline" : null);
+    }
     if (method === "sessionFilePath") {
       if (typeof backend.getSessionFilePath === "function") return backend.getSessionFilePath();
       return backend.sessionFilePath ?? null;

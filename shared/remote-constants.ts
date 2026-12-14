@@ -24,6 +24,8 @@ export const REMOTE_REQUEST_NAMES = [
   "session.send",
   "session.abort",
   "session.reload",
+  "session.compact",
+  "session.setCompactionThreshold",
   "session.queue.guide",
   "session.queue.edit",
   "session.queue.editLock",

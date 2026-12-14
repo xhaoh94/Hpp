@@ -1,5 +1,6 @@
 import { ipcMain, BrowserWindow, dialog, app, type OpenDialogOptions, type SaveDialogOptions } from "electron";
-import { mkdir, readFile, rm, writeFile } from "fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "fs/promises";
+import { randomUUID } from "node:crypto";
 import { dirname, join } from "path";
 import { getHppDataDir } from "../utils/hpp-data-dir";
 import { getAgentPluginRegistry } from "./agent-plugin-registry";
@@ -66,12 +67,17 @@ import {
   type AgentCompactionConfig,
 } from "../../shared/agent-compaction";
 import {
+  CODEBUDDY_DEFAULT_CONTEXT_COMPACTION_PERCENT,
+  CODEX_DEFAULT_CONTEXT_COMPACTION_PERCENT,
   CONTEXT_COMPACTION_THRESHOLDS_KEY,
   contextCompactionThresholdKey,
+  defaultContextCompactionThreshold,
   normalizeContextCompactionThreshold,
   normalizeContextCompactionThresholdMap,
   resolveContextCompactionThreshold,
   type ContextCompactionThresholdModel,
+  type SessionCompactionPolicies,
+  type SessionCompactionPolicy,
 } from "../../shared/context-compaction-threshold";
 import {
   normalizeAgentSubagentConfig,
@@ -277,7 +283,7 @@ async function loadSavedAgentCompactionConfig(agentId: string): Promise<AgentCom
  * 智能压缩阈值（%）。这是渲染层「上下文用量」弹窗里的设置。
  *
  * 只按「渠道 + 模型」保存（`contextCompactionThresholds` 映射）；没配置过的
- * 模型一律用默认 100%（不自动压缩）。
+ * 模型根据本次会话的原生能力和上下文窗口计算默认值。
  */
 interface SavedCompactionThresholds {
   thresholds: Record<string, number>;
@@ -289,6 +295,43 @@ const LEGACY_COMPACTION_THRESHOLD_KEYS = [
   "contextCompactionTiers",
 ] as const;
 
+/** 在 settings 写队列内调用。只有确实没有配置时才从空对象开始。 */
+async function readThresholdSettings(settingsPath: string): Promise<Record<string, unknown>> {
+  // store:save 轮换备份时如果进程退出，可能只剩 .bak。
+  for (const path of [settingsPath, `${settingsPath}.bak`]) {
+    let raw: string;
+    try {
+      raw = await readFile(path, "utf8");
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") continue;
+      throw error;
+    }
+    let settings: unknown;
+    try {
+      settings = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    } catch {
+      throw new Error("设置文件解析失败，已保留原文件。");
+    }
+    if (!isRecord(settings) || (settings.general !== undefined && !isRecord(settings.general))) {
+      throw new Error("设置文件格式异常，已保留原文件。");
+    }
+    return settings;
+  }
+  return {};
+}
+
+async function writeThresholdSettings(settingsPath: string, settings: Record<string, unknown>) {
+  await mkdir(dirname(settingsPath), { recursive: true });
+  const tempPath = `${settingsPath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+    await rename(tempPath, settingsPath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function loadSavedCompactionThresholds(): Promise<SavedCompactionThresholds> {
   try {
     // 读也要排进 settings 写队列：写入是「先截断再写」，并发读可能读到半截 JSON，
@@ -297,9 +340,7 @@ async function loadSavedCompactionThresholds(): Promise<SavedCompactionThreshold
     return await queueNamedWrite("settings", async () => {
       const settingsPath = getSettingsJsonPath();
       // 与渲染层设置读写共用同一份 settings.json：写在别处等于「拖完就变回默认值」。
-      const settings = JSON.parse(
-        (await readFile(settingsPath, "utf8")).replace(/^\uFEFF/, ""),
-      ) as Record<string, unknown>;
+      const settings = await readThresholdSettings(settingsPath);
       const general = isRecord(settings.general) ? settings.general : {};
       const thresholds = normalizeContextCompactionThresholdMap(general[CONTEXT_COMPACTION_THRESHOLDS_KEY]);
 
@@ -315,8 +356,7 @@ async function loadSavedCompactionThresholds(): Promise<SavedCompactionThreshold
       if (removedLegacy) {
         try {
           settings.general = general;
-          await mkdir(dirname(settingsPath), { recursive: true });
-          await writeFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+          await writeThresholdSettings(settingsPath, settings);
         } catch {
           // 下次启动还会再试。
         }
@@ -338,22 +378,14 @@ async function loadSavedCompactionThresholds(): Promise<SavedCompactionThreshold
 async function persistCompactionThreshold(key: string, percent: number): Promise<void> {
   await queueNamedWrite("settings", async () => {
     const settingsPath = getSettingsJsonPath();
-    const dataDir = dirname(settingsPath);
-    let settings: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse((await readFile(settingsPath, "utf8")).replace(/^\uFEFF/, ""));
-      if (isRecord(parsed)) settings = parsed;
-    } catch {
-      settings = {};
-    }
+    const settings = await readThresholdSettings(settingsPath);
     const general = isRecord(settings.general) ? settings.general : {};
     // 顺手清掉旧版全局字段：它们已经不再参与判定，不该继续留在文件里。
     for (const legacyKey of LEGACY_COMPACTION_THRESHOLD_KEYS) delete general[legacyKey];
     const thresholds = normalizeContextCompactionThresholdMap(general[CONTEXT_COMPACTION_THRESHOLDS_KEY]);
     thresholds[key] = percent;
     settings.general = { ...general, [CONTEXT_COMPACTION_THRESHOLDS_KEY]: thresholds };
-    await mkdir(dataDir, { recursive: true });
-    await writeFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+    await writeThresholdSettings(settingsPath, settings);
   });
 }
 
@@ -401,11 +433,12 @@ export class AgentManager {
   /** 每个会话当前的模型，用来把阈值解析到「渠道 + 模型」这一级。 */
   private sessionModels = new Map<string, ContextCompactionThresholdModel>();
   /**
-   * 跨 Agent 的智能压缩触发器。用量到了阈值、回合结束就调后端已有的 compact()，
-   * 所以不需要给各家 CLI 写自动压缩配置，也不用重开会话。
+   * 支持原生压缩的后端自行触发，其余后端在回合结束时由控制器触发。
    */
   private readonly compactionController = new ContextCompactionController({
     getBackend: (sessionId) => this.sessionAgents.get(sessionId),
+    getDefaultThreshold: (sessionId, contextWindow) =>
+      defaultContextCompactionThreshold(contextWindow, this.getCompactionPolicy(sessionId)),
     onError: (sessionId, message) => {
       // message 是纯原因（如 SESSION_BUSY）：界面会加「上下文压缩失败：」前缀，
       // 日志这边补上前缀便于检索。
@@ -519,8 +552,8 @@ export class AgentManager {
     sessionId: string, agentId: string, projectPath: string,
     existingSessionFilePath?: string
   ): Promise<void> {
-    // 阈值加载是旁路，不阻塞建会话。
-    void this.ensureCompactionThresholdLoaded();
+    // 与后端初始化并行读取，首条消息发出前必须区分自定义值与默认值。
+    const thresholdsReady = this.ensureCompactionThresholdLoaded();
     if (this.pluginCatalogMutating) {
       throw new Error("Agent 插件正在安装或刷新，请等待操作完成。");
     }
@@ -603,7 +636,7 @@ export class AgentManager {
         initSettled = true;
       });
       try {
-        await initPromise;
+        await Promise.all([initPromise, thresholdsReady]);
         if (lifecycleGeneration !== this.lifecycleGeneration) {
           throw new Error("Agent 运行时正在关闭，会话初始化已取消。");
         }
@@ -619,6 +652,7 @@ export class AgentManager {
           this.sessionAgentTypes.delete(sessionId);
           this.sessionFilePaths.delete(sessionId);
           this.sessionProjectPaths.delete(sessionId);
+          this.publishCompactionPolicies();
         }
         clearPendingUIEvents(sessionId);
         if (this.activeSessionId === sessionId) this.activeSessionId = null;
@@ -630,6 +664,7 @@ export class AgentManager {
       if (fp) this.sessionFilePaths.set(sessionId, fp);
 
       this.activeSessionId = sessionId;
+      this.publishCompactionPolicies();
       resolveAttempt();
     } catch (error) {
       rejectAttempt(error);
@@ -797,8 +832,63 @@ export class AgentManager {
    */
   resolveSessionCompactionThreshold(sessionId?: string | null): number {
     const id = typeof sessionId === "string" ? sessionId.trim() : "";
-    const model = id ? this.sessionModels.get(id) : undefined;
-    return resolveContextCompactionThreshold(this.compactionThresholds, model);
+    return this.compactionController.getThreshold(id || this.activeSessionId || undefined);
+  }
+
+  /** 用户是否显式保存过这个会话当前模型的阈值（而不是 Hpp 的默认推算）。 */
+  hasCustomCompactionThreshold(sessionId?: string | null): boolean {
+    const id = typeof sessionId === "string" ? sessionId.trim() : "";
+    const key = contextCompactionThresholdKey(id ? this.sessionModels.get(id) : undefined);
+    return !!key && typeof this.compactionThresholds[key] === "number";
+  }
+
+  private getCompactionPolicy(sessionId: string): SessionCompactionPolicy {
+    const agent = this.sessionAgents.get(sessionId);
+    const mode = agent?.nativeCompactionMode ?? (agent?.compact ? "post-turn" : "unsupported");
+    if (mode === "background") {
+      switch (this.sessionAgentTypes.get(sessionId)) {
+        case "codex": return { mode, defaultThreshold: CODEX_DEFAULT_CONTEXT_COMPACTION_PERCENT };
+        case "codebuddy": return { mode, maxDefaultThreshold: CODEBUDDY_DEFAULT_CONTEXT_COMPACTION_PERCENT };
+      }
+    }
+    return { mode };
+  }
+
+  /** 同一渠道和模型可能在不同运行时中使用，执行方式由实际会话决定。 */
+  getCompactionPolicies(): SessionCompactionPolicies {
+    const policies: SessionCompactionPolicies = {};
+    for (const id of this.sessionAgents.keys()) policies[id] = this.getCompactionPolicy(id);
+    return policies;
+  }
+
+  private publishCompactionPolicies() {
+    if (this.window && !this.window.isDestroyed?.()) {
+      this.window.webContents.send("agent:compactionPolicies", this.getCompactionPolicies());
+    }
+  }
+
+  getCompactionSendOptions(sessionId?: string | null) {
+    const id = sessionId || this.activeSessionId;
+    const percent = this.resolveSessionCompactionThreshold(id);
+    const window = id && this.sessionAgents.get(id)?.nativeCompactionMode === "token-limit"
+      ? this.compactionController.getSessionContextWindow(id)
+      : undefined;
+    return {
+      contextCompactionThreshold: percent,
+      contextCompactionThresholdCustom: this.hasCustomCompactionThreshold(id),
+      ...(window && Number.isSafeInteger(window) && percent < 100
+        ? { contextCompactionTokenLimit: Math.max(1, Math.round(window * percent / 100)) }
+        : {}),
+    };
+  }
+
+  private applySavedThreshold(sessionId: string, model: ContextCompactionThresholdModel) {
+    if (this.hasCustomCompactionThreshold(sessionId)) {
+      this.compactionController.setSessionThreshold(
+        sessionId,
+        resolveContextCompactionThreshold(this.compactionThresholds, model),
+      );
+    }
   }
 
   /**
@@ -806,7 +896,7 @@ export class AgentManager {
    *
    * 阈值只按「渠道 + 模型」保存：同一个模型可能开着多个会话，一起切换。
    * 没有模型作用域的调用直接拒绝，避免再退化成全局设置。
-   * 刻意不下发给各后端——触发统一由 Hpp 自己判定，各家配置保持原样。
+   * 下次发送时把最新值交给支持原生压缩的后端，其余会话由 Hpp 在回合结束后判定。
    */
   async setCompactionThreshold(
     percent: unknown,
@@ -820,16 +910,11 @@ export class AgentManager {
     }
 
     const key = contextCompactionThresholdKey(model)!;
-    if (sessionId) this.sessionModels.set(sessionId, model);
+    if (sessionId && !this.sessionModels.has(sessionId)) this.applySessionModel(sessionId, model);
+    // 写成功后才更新内存和界面，避免手机端收到成功响应却读回旧值。
+    await persistCompactionThreshold(key, normalized);
     this.compactionThresholds[key] = normalized;
     this.compactionThresholdOverrides.add(key);
-    // 落盘放在主进程：读改写整份 settings 必须和其它设置走同一条队列。
-    try {
-      await persistCompactionThreshold(key, normalized);
-    } catch (error: unknown) {
-      // 落盘失败不影响本次触发点（内存已更新），下次拖动会再写一次。
-      console.warn(`[agent-manager] 保存压缩阈值失败：${getErrorMessage(error)}`);
-    }
     const appliedSessionIds: string[] = [];
     // 同一渠道 + 模型可能开着多个会话：它们应该一起切换阈值。
     for (const [sid, current] of this.sessionModels.entries()) {
@@ -846,17 +931,14 @@ export class AgentManager {
    * 四家后端（pi / claude / codex / opencode）都按这个口径上报。
    */
   observeSessionEvent(sessionId: string, event: Record<string, unknown>): void {
-    this.compactionController.observeEvent(sessionId, event);
-    // 控制器在 model_changed / agent_init 时会清掉旧状态（含会话阈值），
-    // 这里按已知模型重新解析一次，避免退回缺省阈值误触发。
     if (event.type === "model_changed") {
-      // 有的后端换模型时只发一个裸事件、不带 model：这时沿用已知模型，
-      // 别把会话阈值清掉后退回缺省值（表现是自动压缩突然不再触发）。
+      // 每次发送前都可能重选同一模型。保留已同步的私有模型窗口和触发状态。
       const model = readContextCompactionModel(event.model) ?? this.sessionModels.get(sessionId);
-      // 先让控制器处理 model_changed（它会清掉旧状态），再按新模型设置阈值。
       if (model) this.applySessionModel(sessionId, model);
+      else this.compactionController.observeEvent(sessionId, event);
       return;
     }
+    this.compactionController.observeEvent(sessionId, event);
     if (event.type === "agent_init") {
       const model = this.sessionModels.get(sessionId);
       if (model) this.applySessionModel(sessionId, model);
@@ -864,18 +946,18 @@ export class AgentManager {
   }
 
   /** 记录会话使用的模型（setModel 调用点用），并按该模型刷新阈值。 */
-  rememberSessionModel(sessionId: string | null | undefined, provider: string, modelId: string): void {
+  rememberSessionModel(sessionId: string | null | undefined, provider: string, modelId: string, contextWindow?: number): void {
     const id = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!id) return;
     const model = readContextCompactionModel({ provider, id: modelId });
-    if (model) this.applySessionModel(id, model);
+    if (model) this.applySessionModel(id, model, contextWindow);
   }
 
   /**
    * 记录会话的上下文窗口（渲染层从模型目录拿到的那份），给压缩判定当兜底。
    *
    * 有的后端上报的用量事件不带窗口（老版本 OpenCode、部分第三方插件），
-   * 没有窗口就算不出比例，阈值会静默失效。后端自己上报的窗口优先。
+   * 没有窗口就算不出比例，阈值会静默失效。目录里没有窗口时使用后端上报值。
    * 带 model 时若与会话已知模型不一致就丢弃：切模型的瞬间渲染层可能还在
    * 用上一份目录，那个窗口不能写进新模型的作用域。
    */
@@ -900,24 +982,23 @@ export class AgentManager {
     return { success: true };
   }
 
-  private applySessionModel(sessionId: string, model: ContextCompactionThresholdModel): void {
+  private applySessionModel(sessionId: string, model: ContextCompactionThresholdModel, contextWindow?: number): void {
+    const previous = this.sessionModels.get(sessionId);
+    if (previous && (previous.provider !== model.provider || previous.id !== model.id)) {
+      this.compactionController.forget(sessionId);
+    }
     this.sessionModels.set(sessionId, model);
-    this.compactionController.setSessionThreshold(
-      sessionId,
-      resolveContextCompactionThreshold(this.compactionThresholds, model),
-    );
-    // 分母也走同一份目录：界面显示的「上下文上限」、阈值百分比、插件的自动
-    // 压缩触发点必须是同一个数。目录没收录的私有模型才退回插件上报的窗口。
     const resolved = resolveModelContextWindowFor({ provider: model.provider, modelId: model.id });
-    if (resolved) this.compactionController.setSessionContextWindow(sessionId, resolved.window);
+    const windowSize = resolved?.window ?? contextWindow;
+    if (windowSize) this.compactionController.setSessionContextWindow(sessionId, windowSize);
+    this.applySavedThreshold(sessionId, model);
     // 首次收到模型时再把 settings 读进来；读到后会对已知会话重算一遍。
     void this.ensureCompactionThresholdLoaded();
   }
 
   /**
    * 惰性加载已保存的阈值：settings.json 要走 app.getPath，
-   * 不能在模块加载阶段（app ready 之前）读。不阻塞建会话——
-   * 读盘通常只需几毫秒，期间按默认值判定即可；用户已显式设置过则不覆盖。
+   * 不能在模块加载阶段（app ready 之前）读。首次建会话时和后端初始化并行。
    */
   private ensureCompactionThresholdLoaded(): Promise<void> {
     if (!this.compactionThresholdLoad) {
@@ -932,10 +1013,7 @@ export class AgentManager {
           this.compactionThresholds = merged;
           // 读盘期间可能已经有会话拿着默认阈值在跑：按刚读到的配置重算一次。
           for (const [sessionId, model] of this.sessionModels.entries()) {
-            this.compactionController.setSessionThreshold(
-              sessionId,
-              resolveContextCompactionThreshold(merged, model),
-            );
+            this.applySavedThreshold(sessionId, model);
           }
         })
         .catch(() => undefined);
@@ -1193,6 +1271,8 @@ export class AgentManager {
       }
     }
 
+    this.publishCompactionPolicies();
+
     // The replacement is already initialized and authoritative. Quiesce all
     // old listeners before returning, but do not roll back a healthy
     // replacement merely because teardown of its predecessor reports an
@@ -1321,6 +1401,7 @@ export class AgentManager {
       if (this.activeSessionId === sessionId) this.activeSessionId = null;
     }
 
+    this.publishCompactionPolicies();
     const failureIndex = results.findIndex((result) => result.status === "rejected");
     if (failureIndex >= 0) {
       this.suspendedPluginSessions.set(agentId, { activeSessionId, targets: disposedTargets });
@@ -1384,6 +1465,7 @@ export class AgentManager {
         const sessionFilePath = agent.sessionFilePath || target.sessionFilePath;
         if (sessionFilePath) this.sessionFilePaths.set(target.sessionId, sessionFilePath);
       }
+      this.publishCompactionPolicies();
       if (
         suspended.activeSessionId
         && suspended.targets.some((target) => target.sessionId === suspended.activeSessionId)
@@ -1485,6 +1567,7 @@ export class AgentManager {
       this.compactionController.forget(sessionId);
       this.sessionModels.delete(sessionId);
       this.sessionAgents.delete(sessionId);
+      this.publishCompactionPolicies();
       this.sessionAgentTypes.delete(sessionId);
       this.sessionFilePaths.delete(sessionId);
       this.sessionProjectPaths.delete(sessionId);
@@ -1503,6 +1586,7 @@ export class AgentManager {
     const agents = Array.from(this.sessionAgents.values());
     this.sessionAgents.clear();
     this.sessionAgentTypes.clear();
+    this.publishCompactionPolicies();
     this.sessionFilePaths.clear();
     this.sessionProjectPaths.clear();
     this.runtimeUpdatingAgentIds.clear();
@@ -1975,11 +2059,10 @@ export function registerAgentHandlers(getWindow: () => BrowserWindow | null) {
         permissionMode,
         displayMessage: message,
         hostSystemPrompt: HPP_AGENT_SYSTEM_PROMPT,
-        // 会话级优先、没切过就用全局默认；每轮重新读，工具栏关掉后下一条消息就生效。
-          clientMessageId: options?.clientMessageId,
+        clientMessageId: options?.clientMessageId,
         action: options?.action,
-        // 支持原生自动压缩的 CLI 用它把“长任务中途不触发 Hpp 压缩”补上。
-        contextCompactionThreshold: agentManager.resolveSessionCompactionThreshold(sessionId),
+        // 每轮重新解析，下次发送时应用，不中断正在执行的回合。
+        ...agentManager.getCompactionSendOptions(sessionId),
       });
       return { success: true };
     } catch (err: unknown) {
@@ -2018,6 +2101,8 @@ export function registerAgentHandlers(getWindow: () => BrowserWindow | null) {
       return { success: false, error: getErrorMessage(err), appliedSessionIds: [] };
     }
   });
+
+  ipcMain.handle("agent:getCompactionPolicies", () => agentManager.getCompactionPolicies());
 
   ipcMain.handle("agent:setCompactionThreshold", async (
     _event,
@@ -2497,7 +2582,7 @@ export function registerAgentHandlers(getWindow: () => BrowserWindow | null) {
     }
   });
 
-  ipcMain.handle("agent:setModel", async (_event, provider: string, modelId: string, sessionId?: string) => {
+  ipcMain.handle("agent:setModel", async (_event, provider: string, modelId: string, sessionId?: string, contextWindow?: number) => {
     try {
       const agentType = sessionId ? agentManager.getSessionAgentType(sessionId) : agentManager.getActiveAgentType();
       if (agentType) {
@@ -2528,7 +2613,7 @@ export function registerAgentHandlers(getWindow: () => BrowserWindow | null) {
         "切换模型超时，插件未响应，请重试。",
       );
       // 压缩阈值按「渠道 + 模型」解析：确认切换成功后立刻换到新模型的阈值。
-      agentManager.rememberSessionModel(sessionId ?? agentManager.getActiveSessionId(), provider, modelId);
+      agentManager.rememberSessionModel(sessionId ?? agentManager.getActiveSessionId(), provider, modelId, contextWindow);
       return { success: true };
     } catch (err: unknown) {
       return { success: false, error: getErrorMessage(err) };

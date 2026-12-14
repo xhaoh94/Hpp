@@ -252,6 +252,24 @@ describe("SessionCommandCoordinator", () => {
     );
   });
 
+  it("从后台会话发送消息时同步该会话自己的模型窗口", async () => {
+    const background = session("background-threshold");
+    useProjectStore.setState((state) => ({
+      projects: state.projects.map((p) => ({ ...p, sessions: [...p.sessions, background] })),
+      initializedSessionIds: new Set([...state.initializedSessionIds, background.id]),
+    }));
+    saveSessionModel(background.id, {
+      provider: "private", id: "large", name: "Large", reasoning: false, contextWindow: 1_000_000,
+    });
+    await SessionCommandCoordinator.sendMessage({
+      sessionId: background.id, clientMessageId: "background-message", message,
+    });
+    expect(electronAPI.agentSetModel).toHaveBeenCalledWith("private", "large", background.id, 1_000_000);
+    expect(electronAPI.agentSetModel.mock.invocationCallOrder[0]).toBeLessThan(
+      electronAPI.agentSendMessage.mock.invocationCallOrder[0],
+    );
+  });
+
   it("queues a running-session send without producing an early user bubble", async () => {
     useProjectStore.setState({ agentStatuses: { "session-one": "running" } });
     electronAPI.agentGetSessionState.mockResolvedValueOnce({ success: true, idle: false });

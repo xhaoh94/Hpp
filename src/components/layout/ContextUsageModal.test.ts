@@ -62,12 +62,14 @@ describe("context usage modal", () => {
     expect(modalSource).toContain("model?: { provider: string; id: string } | null");
     // 当前选择优先，用量事件里的模型兜底（模型目录还没回来时也能确定作用域）。
     expect(modalSource).toContain("const thresholdModel = model ?? usage?.model ?? null;");
-    expect(modalSource).toContain("loadContextCompactionThreshold(thresholdModel)");
+    expect(modalSource).toContain("resolveSessionThreshold(state, sessionId, thresholdModel, thresholdContextWindow)");
     expect(modalSource).toContain("saveContextCompactionThreshold(thresholdModel, normalized, { sessionId })");
-    // 切换模型要重新读阈值，不能沿用上一个模型的值。
-    expect(modalSource).toContain("[thresholdModel?.provider, thresholdModel?.id]");
+    // 切换会话、模型或原生默认值变化时同步已生效的百分比。
+    expect(modalSource).toContain("[sessionId, thresholdModel?.provider, thresholdModel?.id, committedThreshold]");
+    expect(modalSource).not.toContain('agentId === "codex"');
     // 模型未确定时没有保存作用域：拖动直接禁用，避免“拖了又变回去”。
-    expect(modalSource).toContain("const thresholdEditable = !!thresholdModel?.provider && !!thresholdModel?.id;");
+    expect(modalSource).toContain('const thresholdEditable = !!thresholdModel?.provider && !!thresholdModel?.id && mode !== "unsupported"');
+    expect(modalSource).toContain("describeCompactionMode(mode, threshold)");
     expect(modalSource).toContain("if (!thresholdEditable) return;");
     expect(modalSource).toContain("压缩触发点 · 约 ");
 

@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PendingUIResponse } from "@/components/layout/agentEventTypes";
-import { useChatStore } from "@/stores/chat-store";
+import { useChatStore, type SessionContextUsage } from "@/stores/chat-store";
 import { useProjectStore, type ProjectSession } from "@/stores/project-store";
 import { SessionCommandCoordinator } from "./session-command-coordinator";
+import { useCompactionThresholdStore } from "./context-compaction-threshold";
 import {
   abortRemoteSession,
   executeRemoteSessionCommand,
@@ -285,6 +286,188 @@ describe("remote session config output detail level", () => {
         .map(([event]) => event)
         .find((event) => event?.type === "session.config");
       expect(configEvent?.config?.outputDetailLevel).toBe("detailed");
+    });
+  });
+});
+
+describe("remote context compaction", () => {
+  const session: ProjectSession = {
+    id: "session-compact",
+    agentId: "codex",
+    agentSessionId: "session-compact",
+    title: "压缩测试",
+    createdAt: "2026-07-22T00:00:00.000Z",
+    lastActiveAt: "2026-07-22T00:00:00.000Z",
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useProjectStore.setState({
+      projects: [{
+        id: "project-compact",
+        name: "demo",
+        createdAt: 1,
+        sessions: [session],
+      }],
+      activeProjectId: "project-compact",
+      activeSessionId: session.id,
+      projectDataHydrated: true,
+    } as never);
+    useChatStore.setState({ contextUsageBySession: {} });
+    useCompactionThresholdStore.setState({ thresholds: {}, policies: {} });
+    vi.spyOn(SessionCommandCoordinator, "getSessionCommandConfig").mockResolvedValue({
+      model: {
+        id: "model-1",
+        name: "Model",
+        provider: "provider-1",
+        reasoning: false,
+        contextWindow: 200_000,
+      },
+      thinkingLevel: "medium",
+      availableModels: [],
+    });
+    vi.spyOn(SessionCommandCoordinator, "getSessionCommandStatus").mockReturnValue("idle");
+    vi.spyOn(SessionCommandCoordinator, "initializeSession").mockResolvedValue({} as never);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("uses the desktop compact api for a remote session", async () => {
+    const compact = vi.fn(async () => ({ success: true }));
+    vi.stubGlobal("window", {
+      dispatchEvent: vi.fn(),
+      electronAPI: { agentCompactSession: compact },
+    });
+
+    await expect(executeRemoteSessionCommand({
+      commandId: "compact",
+      name: "session.compact",
+      payload: { sessionId: session.id },
+    })).resolves.toEqual({ success: true });
+    expect(compact).toHaveBeenCalledWith(session.id);
+  });
+
+  it("refuses to compact while the turn is running", async () => {
+    vi.mocked(SessionCommandCoordinator.getSessionCommandStatus).mockReturnValue("running");
+    vi.stubGlobal("window", {
+      dispatchEvent: vi.fn(),
+      electronAPI: { agentCompactSession: vi.fn() },
+    });
+
+    await expect(executeRemoteSessionCommand({
+      commandId: "compact-running",
+      name: "session.compact",
+      payload: { sessionId: session.id },
+    })).rejects.toThrow("回合仍在运行");
+  });
+
+  it("sends the exact context usage and explicitly clears it after compaction", async () => {
+    const usage: SessionContextUsage = {
+      contextWindow: 200_000,
+      usedTokens: 80_000,
+      remainingTokens: 120_000,
+      usageRatio: 0.4,
+      source: "exact",
+      model: { provider: "provider-1", id: "model-1" },
+      updatedAt: 1,
+    };
+    const remotePublish = vi.fn();
+    vi.stubGlobal("window", {
+      dispatchEvent: vi.fn(),
+      electronAPI: {
+        loadData: vi.fn(async () => ({ general: {} })),
+        remotePublish,
+      },
+    });
+    useChatStore.setState({ contextUsageBySession: { [session.id]: usage } });
+
+    const config = await executeRemoteSessionCommand({
+      commandId: "usage-before",
+      name: "session.models.get",
+      payload: { sessionId: session.id },
+    }) as { contextUsage: { usedTokens?: number; usageRatio?: number } | null };
+    expect(config.contextUsage).toMatchObject({ usedTokens: 80_000, usageRatio: 0.4 });
+
+    useChatStore.setState({ contextUsageBySession: {} });
+    const cleared = await executeRemoteSessionCommand({
+      commandId: "usage-cleared",
+      name: "session.models.get",
+      payload: { sessionId: session.id },
+    }) as { contextUsage: unknown };
+    expect(cleared.contextUsage).toBeNull();
+  });
+
+  it("切换模型后不按旧模型的窗口计算默认阈值", async () => {
+    vi.stubGlobal("window", { electronAPI: {
+      loadData: vi.fn(async () => ({ general: {} })),
+      remotePublish: vi.fn(),
+    } });
+    useChatStore.setState({ contextUsageBySession: { [session.id]: {
+      model: { provider: "old", id: "model-1" }, contextWindow: 1_000_000,
+      usedTokens: 300_000, updatedAt: 1, source: "exact",
+    } } });
+    await expect(executeRemoteSessionCommand({
+      commandId: "switch", name: "session.models.get", payload: { sessionId: session.id },
+    })).resolves.toMatchObject({ contextUsage: null, contextCompactionThreshold: 100 });
+  });
+
+  it.each([true, false])("Codex 默认值跟随后端实际能力（原生支持 %s）", async (native) => {
+    useCompactionThresholdStore.setState({ policies: {
+      [session.id]: native ? { mode: "background", defaultThreshold: 65 } : { mode: "token-limit" },
+    } });
+    vi.stubGlobal("window", {
+      dispatchEvent: vi.fn(),
+      electronAPI: {
+        loadData: vi.fn(async () => ({ general: {} })),
+        remotePublish: vi.fn(),
+      },
+    });
+
+    const config = await executeRemoteSessionCommand({
+      commandId: "codex-default-threshold",
+      name: "session.models.get",
+      payload: { sessionId: session.id },
+    }) as { contextCompactionThreshold?: number; contextCompactionMode?: string };
+    expect(config.contextCompactionMode).toBe(native ? "background" : "inline");
+
+    expect(config.contextCompactionThreshold).toBe(native ? 65 : 100);
+  });
+
+  it("saves the threshold for the session model and publishes the new config", async () => {
+    let saved = 70;
+    const setThreshold = vi.fn(async (percent: number) => {
+      saved = percent;
+      return { success: true };
+    });
+    const remotePublish = vi.fn();
+    vi.stubGlobal("window", {
+      dispatchEvent: vi.fn(),
+      electronAPI: {
+        loadData: vi.fn(async () => ({
+          general: { contextCompactionThresholds: { "provider-1:model-1": saved } },
+        })),
+        agentSetCompactionThreshold: setThreshold,
+        remotePublish,
+      },
+    });
+
+    await executeRemoteSessionCommand({
+      commandId: "threshold",
+      name: "session.setCompactionThreshold",
+      payload: { sessionId: session.id, percent: 60 },
+    });
+
+    expect(setThreshold).toHaveBeenCalledWith(60, {
+      sessionId: session.id,
+      model: { provider: "provider-1", id: "model-1" },
+    });
+    await vi.waitFor(() => {
+      const configEvent = remotePublish.mock.calls
+        .map(([event]) => event)
+        .find((event) => event?.type === "session.config");
+      expect(configEvent?.config?.contextCompactionThreshold).toBe(60);
     });
   });
 });

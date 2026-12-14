@@ -60,6 +60,11 @@ interface AgentSendOptions {
   hostSystemPrompt?: string;
   clientMessageId?: string;
   action?: AgentActionInvocation;
+  /**
+   * Hpp 的压缩阈值（百分比）。Pi 的原生自动压缩按 reserveTokens 判定，
+   * 由 worker 按当前模型窗口换算后写进 SDK 设置。
+   */
+  contextCompactionThreshold?: number;
 }
 
 interface AgentInitOptions {
@@ -453,6 +458,8 @@ export class PiSDKAgent {
   private isReady = false;
   private hostSystemPrompt = "";
   private compactionConfig = normalizeAgentCompactionConfig(undefined);
+  /** worker 上报：SDK 支持把 Hpp 阈值写进按模型的 reserveTokens。 */
+  private nativeAutoCompactionSupported = false;
   private subagentConfig: AgentSubagentConfig | undefined;
   private builtinExtensionConfig: AgentBuiltinExtensionConfig = normalizeAgentBuiltinExtensionConfig(undefined);
   /**
@@ -657,6 +664,7 @@ export class PiSDKAgent {
           if (data.type === "ready") {
             this._sessionFilePath = optionalString(data.sessionFilePath) || existingSessionFilePath || null;
             this.isReady = true;
+            this.nativeAutoCompactionSupported = data.nativeAutoCompactionSupported === true;
             // spawn→ready 的总耗时（含 node 启动、worker 模块加载和 init 全流程）。
             logTiming(
               `[Hpp timing] pi:worker-ready project=${projectPath} spawnMs=${spawnElapsed} totalMs=${Date.now() - initStartedAt}`,
@@ -713,6 +721,7 @@ export class PiSDKAgent {
         permissionMode: options?.permissionMode || "auto",
         hostSystemPrompt: options?.hostSystemPrompt,
         action: options?.action,
+        contextCompactionThreshold: options?.contextCompactionThreshold,
       });
     } catch (error) {
       this.activePromptIds.delete(promptId);
@@ -751,6 +760,14 @@ export class PiSDKAgent {
         reject(error);
       }
     });
+  }
+
+  /**
+   * Pi SDK 自己在每次请求前按 reserveTokens 判定压缩，Hpp 的控制器再压一次
+   * 会撞上它的压缩锁。只有确认 SDK 支持按模型覆盖阈值时才跳过控制器。
+   */
+  get prefersNativeAutoCompaction(): boolean {
+    return this.nativeAutoCompactionSupported;
   }
 
   isIdle(): boolean {
@@ -1191,6 +1208,7 @@ export class PiSDKAgent {
     this.compactionActive = false;
     this.isAborting = false;
     this.isReady = false;
+    this.nativeAutoCompactionSupported = false;
     this.models = [];
     this.pendingAssistantError = "";
     this.piSubagentStarts.clear();

@@ -31,6 +31,7 @@ class FakeSession {
   sessionFile = "fake-session.jsonl";
   sessionManager;
   modelRegistry;
+  settingsManager = null;
   listener = null;
   uiContext = null;
   activeRun = null;
@@ -152,7 +153,15 @@ class FakeSession {
     const levels = this.getAvailableThinkingLevels();
     this.thinkingLevel = levels.includes(level) ? level : levels[0];
   }
-  async setModel(model) { this.model = model; }
+  async setModel(model) {
+    this.model = model;
+    this.recordCompactionSettings();
+  }
+  recordCompactionSettings() {
+    if (!process.env.PI_TEST_COMPACTION_LOG) return;
+    const settings = this.settingsManager.getCompactionSettings(this.model);
+    appendFileSync(process.env.PI_TEST_COMPACTION_LOG, settings.reserveTokens + "\\n");
+  }
   // 模拟 SDK 提供精确上下文计数的版本（仅测试开启）；未开启时返回 undefined，
   // 让 worker 回退到本次请求的输入 token 估算。
   getContextUsage() {
@@ -189,6 +198,7 @@ class FakeSession {
   }
 
   prompt(message) {
+    this.recordCompactionSettings();
     this.activeRun = this.runPrompt(message).finally(() => { this.activeRun = null; });
     return this.activeRun;
   }
@@ -595,6 +605,8 @@ const availableModels = [{
   provider: "test-provider",
   reasoning: true,
   input: ["text"],
+  // 原生压缩阈值按窗口换算：固定一个窗口，测试才能断言 reserveTokens。
+  contextWindow: 200000,
   thinkingLevels: ["off", "minimal", "low", "medium", "high"],
 }, {
   // 只声明 1 个非 off 档位（medium）：hasDeclaredLevels=true 但只 1 档 → 思考开关。
@@ -612,6 +624,8 @@ const availableModels = [{
   provider: "test-provider",
   reasoning: true,
   input: ["text"],
+  // 与 pi-model 不同窗口：验证切模型后按新窗口重算 reserveTokens。
+  contextWindow: 100000,
   thinkingLevelMap: { off: "off", minimal: null, low: null, medium: null, high: null, xhigh: null, max: null, ultra: "ultra" },
 }, {
   // 标准档位与非标准档位共存：ultra 一并上报；map 里 max 有效，
@@ -762,7 +776,18 @@ const builtinCatalogueWindowModels = [
   { id: "gpt-5.6-sol", provider: "cloudflare-workers-ai", contextWindow: 9999999, reasoning: true },
   { id: "gpt-5.6-sol", provider: "openai", contextWindow: 262144, reasoning: true },
 ];
-export const SettingsManager = { create: () => ({ getRetrySettings: () => ({ enabled: true, maxRetries: 1, baseDelayMs: 1 }) }) };
+export const SettingsManager = {
+  create: () => SettingsManager.inMemory(),
+  inMemory: ({ compaction = {} } = {}) => ({
+    getRetrySettings: () => ({ enabled: true, maxRetries: 1, baseDelayMs: 1 }),
+    getCompactionEnabled: () => process.env.PI_TEST_COMPACTION !== "disabled",
+    getCompactionSettings(model) {
+      const override = model && process.env.PI_TEST_COMPACTION !== "legacy"
+        ? compaction.modelOverrides?.[model.provider + "/" + model.id] : undefined;
+      return { enabled: this.getCompactionEnabled(), reserveTokens: override?.reserveTokens ?? compaction.reserveTokens ?? 16384 };
+    },
+  }),
+};
 export class DefaultResourceLoader {
   constructor(options = {}) {
     const factories = options.extensionFactories || [];
@@ -817,13 +842,14 @@ export class DefaultResourceLoader {
   }
 }
 export const SessionManager = FakeSessionManager;
-export const createAgentSession = async ({ sessionManager, modelRegistry, modelRuntime, resourceLoader }) => {
+export const createAgentSession = async ({ sessionManager, modelRegistry, modelRuntime, resourceLoader, settingsManager }) => {
   const session = new FakeSession(
     sessionManager,
     modelRegistry || new ModelRegistry(modelRuntime),
     resourceLoader.extensionFactories,
     resourceLoader.appendSystemPrompt,
   );
+  session.settingsManager = settingsManager;
   // 真实 SDK 的 session 在构造时持有 resourceLoader（只有 getter），
   // 热切换扩展时 worker 改的是 loader 实例、再调 session.reload()。
   session.resourceLoader = resourceLoader;
@@ -1039,6 +1065,43 @@ describe("Pi SDK worker protocol", () => {
   afterEach(async () => {
     await Promise.all(children.splice(0).map(stopWorker));
     await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it("只在当前会话按模型应用阈值，切换前后不修改 Pi 的设置文件", async () => {
+    const log = join(tempRoot, "compaction.log");
+    const settings = join(agentDir, "settings.json");
+    const original = JSON.stringify({ compaction: { keepRecentTokens: 9000 } });
+    await writeFile(settings, original);
+    const worker = startWorker(runtimeRoot, agentDir, { PI_TEST_COMPACTION_LOG: log });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    expect((await worker.waitFor((m) => m.type === "ready")).nativeAutoCompactionSupported).toBe(true);
+
+    const switchTo = async (modelId: string) => {
+      worker.send({ id: modelId, type: "setModel", provider: "test-provider", modelId });
+      await worker.waitFor((m) => m.type === "model_changed" && m.id === modelId);
+    };
+    const prompt = async (percent: number) => {
+      const id = String(percent);
+      worker.send({ id, type: "prompt", message: "loaded-tools", contextCompactionThreshold: percent });
+      await worker.waitFor((m) => m.type === "prompt_done" && m.id === id);
+    };
+    await switchTo("pi-model");
+    await prompt(40);
+    await switchTo("custom-off-ultra-model");
+    await prompt(60);
+    await prompt(100);
+    // 选模型时尚未收到该模型的阈值，保持 SDK 默认值。
+    expect((await readFile(log, "utf8")).trim().split("\n").map(Number))
+      .toEqual([16384, 120000, 16384, 40000, 0]);
+    expect(await readFile(settings, "utf8")).toBe(original);
+  });
+
+  it.each(["legacy", "disabled"])("原生压缩不可用时保留 Hpp 兜底（%s）", async (mode) => {
+    const worker = startWorker(runtimeRoot, agentDir, { PI_TEST_COMPACTION: mode });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    expect((await worker.waitFor((m) => m.type === "ready")).nativeAutoCompactionSupported).toBe(false);
   });
 
   it("reports the current model's native thinking levels and its effective selection", async () => {

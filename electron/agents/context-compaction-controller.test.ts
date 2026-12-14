@@ -17,12 +17,17 @@ function createHarness(options?: {
   threshold?: number;
   idle?: boolean;
   compact?: () => Promise<void>;
+  prefersNativeAutoCompaction?: boolean;
 }) {
   let idle = options?.idle ?? true;
   const compact = vi.fn(options?.compact ?? (async () => {}));
   const errors: string[] = [];
   const controller = new ContextCompactionController({
-    getBackend: () => ({ isIdle: () => idle, compact }),
+    getBackend: () => ({
+      isIdle: () => idle,
+      compact,
+      prefersNativeAutoCompaction: options?.prefersNativeAutoCompaction,
+    }),
     onError: (_sessionId, message) => errors.push(message),
   }, options?.threshold ?? 80);
   return {
@@ -44,6 +49,15 @@ describe("ContextCompactionController", () => {
     controller.observeEvent(SESSION, endTurn);
     await flush();
     expect(compact).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves compaction to backends that already run it in the background", async () => {
+    const { controller, compact } = createHarness({ prefersNativeAutoCompaction: true });
+    controller.observeEvent(SESSION, startTurn);
+    controller.observeEvent(SESSION, usage(850_000));
+    controller.observeEvent(SESSION, endTurn);
+    await flush();
+    expect(compact).not.toHaveBeenCalled();
   });
 
   it("无 phase 的压缩兜底事件不会提前解除压制", async () => {

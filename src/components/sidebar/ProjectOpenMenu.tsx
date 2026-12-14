@@ -44,17 +44,25 @@ function EditorAppIcon({ editorId, iconDataUrl }: { editorId: string; iconDataUr
 }
 
 interface ProjectOpenMenuProps {
-  /** 当前项目或会话工作区目录。 */
+  /** 当前项目目录。 */
   projectPath: string;
+  /** 触发按钮样式；默认使用资源管理器顶部图标按钮。 */
+  triggerClassName?: string;
+  /** 触发按钮图标尺寸。 */
+  iconSize?: number;
 }
 
 /**
- * 聊天顶部栏最右侧的「从外部打开」入口。
+ * 项目卡片上的「从外部打开」入口。
  *
  * 菜单同时提供编辑器列表和「在终端打开」；终端始终可用，
  * 所以没检测到编辑器时菜单也不会消失。
  */
-export function ProjectOpenMenu({ projectPath }: ProjectOpenMenuProps) {
+export function ProjectOpenMenu({
+  projectPath,
+  triggerClassName = "file-tree-header-btn",
+  iconSize = 14,
+}: ProjectOpenMenuProps) {
   const [menu, setMenu] = useState<OpenMenuState | null>(null);
 
   const openMenu = useCallback(async (event: MouseEvent<HTMLButtonElement>) => {
@@ -111,14 +119,17 @@ export function ProjectOpenMenu({ projectPath }: ProjectOpenMenuProps) {
     <>
       <button
         type="button"
-        className="file-tree-header-btn"
-        onClick={(event) => void openMenu(event)}
+        className={triggerClassName}
+        onClick={(event) => {
+          event.stopPropagation();
+          void openMenu(event);
+        }}
         title="从外部打开"
         aria-label="从外部打开"
         aria-haspopup="menu"
         aria-expanded={!!menu}
       >
-        <ExternalLink size={14} strokeWidth={1.9} />
+        <ExternalLink size={iconSize} strokeWidth={1.9} />
       </button>
       {menu && createPortal(
         <div

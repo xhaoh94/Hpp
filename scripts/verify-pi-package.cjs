@@ -14,6 +14,7 @@ const requiredFiles = [
   "pi-fork-utils.mjs",
   "pi-agent-dir.mjs",
   "model-context-window.mjs",
+  "compaction-threshold.mjs",
   "shell-environment.mjs",
   "shell-sessions.mjs",
   "shell-pty-host.mjs",

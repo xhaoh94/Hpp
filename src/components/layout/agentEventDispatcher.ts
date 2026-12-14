@@ -699,8 +699,9 @@ export function dispatchAgentEvent(event: AgentEvent, controller: AgentEventRunt
       // 压缩成功或失败后，压缩前的上下文占用都不再可靠；
       // 暂时只显示当前模型窗口，等待下一次请求重新上报用量。
       if (event.phase !== "started") {
-        useChatStore.getState().clearSessionContextUsage(currentSessionId);
+        // Zustand 会同步通知远程桥接，必须先清掉它读取的持久化缓存。
         saveSessionContextUsage(currentSessionId, null);
+        useChatStore.getState().clearSessionContextUsage(currentSessionId);
       }
       appendContextCompactionDivider(
         currentSessionId,

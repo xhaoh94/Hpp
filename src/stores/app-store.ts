@@ -3,7 +3,7 @@ import { normalizeHiddenProjectIds } from "@/lib/project-visibility";
 
 export type SidebarTab = "projects" | "files" | "settings";
 
-export const DEFAULT_SIDEBAR_WIDTH = 250;
+export const DEFAULT_SIDEBAR_WIDTH = 300;
 export const MIN_SIDEBAR_WIDTH = 180;
 
 export interface FileRevealRequest {

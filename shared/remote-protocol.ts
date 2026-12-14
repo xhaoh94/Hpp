@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ContextCompactionMode } from "./context-compaction-threshold";
 import type { DiffLike } from "./diff-summary";
 import type { SharedModel } from "./models";
 import type { ProcessEntryView, ProcessPlanStepsSource, ProcessSubagentStopReason, ProcessSubagentUsage } from "./process-view";
@@ -119,6 +120,11 @@ const sessionSendPayloadSchema = z.object({
 
 const sessionIdPayloadSchema = z.object({ sessionId: sessionIdSchema });
 
+const sessionCompactionThresholdPayloadSchema = z.object({
+  sessionId: sessionIdSchema,
+  percent: z.number().finite(),
+});
+
 const sessionActionsPayloadSchema = z.object({
   sessionId: sessionIdSchema,
   reload: z.boolean().default(false),
@@ -232,8 +238,12 @@ export function parseRemoteRequest(value: unknown): RemoteRequestEnvelope {
       break;
     case "session.abort":
     case "session.reload":
+    case "session.compact":
     case "session.models.get":
       payload = sessionIdPayloadSchema.parse(envelope.payload);
+      break;
+    case "session.setCompactionThreshold":
+      payload = sessionCompactionThresholdPayloadSchema.parse(envelope.payload);
       break;
     case "session.actions.get":
       payload = sessionActionsPayloadSchema.parse(envelope.payload);
@@ -274,6 +284,16 @@ export function parseRemoteRequest(value: unknown): RemoteRequestEnvelope {
 
 export interface RemoteModel extends SharedModel {}
 
+/** 桌面端最近一次上报的上下文读数；移动端不再从消息 token 反推。 */
+export interface RemoteContextUsage {
+  contextWindow?: number;
+  usedTokens?: number;
+  remainingTokens?: number;
+  usageRatio?: number;
+  source?: string;
+  updatedAt?: number;
+}
+
 export interface RemoteSessionConfig {
   model: RemoteModel | null;
   thinkingLevel: string;
@@ -284,6 +304,14 @@ export interface RemoteSessionConfig {
    * 保证移动端与桌面端渲染一致。缺省（旧版宿主）按「详细」处理。
    */
   outputDetailLevel?: OutputDetailLevel;
+  /**
+   * 桌面端精确上下文读数。null 表示宿主支持该字段但当前没有读数
+   * （例如刚压缩完、等待下一轮请求）；缺省表示旧版宿主不提供。
+   */
+  contextUsage?: RemoteContextUsage | null;
+  /** 当前模型的自动压缩阈值（百分比）。缺省表示旧版宿主不提供。 */
+  contextCompactionThreshold?: number;
+  contextCompactionMode?: ContextCompactionMode;
   availableModels?: RemoteModel[];
   /**
    * 渠道 id → 渠道名。移动端模型列表的一级标题显示渠道名，

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ensureSessionMessagesLoaded, getSessionModel, getSessionThinking, SESSION_CONFIG_UPDATED_EVENT } from "@/hooks/useDataPersistence";
+import { ensureSessionMessagesLoaded, getSessionContextUsage, getSessionModel, getSessionThinking, SESSION_CONFIG_UPDATED_EVENT } from "@/hooks/useDataPersistence";
 import { executeRemoteSessionCommand } from "@/lib/remote-session-commands";
+import { toRemoteContextUsage } from "@/lib/remote-context-usage";
+import { resolveCompactionMode } from "@shared/context-compaction-threshold";
+import {
+  cacheContextCompactionThresholds,
+  resolveSessionThreshold,
+  subscribeCompactionPolicies,
+  useCompactionThresholdStore,
+} from "@/lib/context-compaction-threshold";
 import { showFloatingToastMessage } from "@/lib/floating-toast";
 import { relativeRemotePath } from "@/lib/project-file-path";
 import { getChatMessagePreviewText } from "@/lib/chat-message-preview";
@@ -263,7 +271,7 @@ function getProjectForSession(projects: Project[], sessionId: string) {
   return projects.find((project) => project.sessions.some((session) => session.id === sessionId));
 }
 
-function buildSessionConfig(
+export function buildSessionConfig(
   sessionId: string,
   planModeEnabled: boolean,
   permissionMode: AgentPermissionMode,
@@ -271,14 +279,24 @@ function buildSessionConfig(
 ): RemoteSessionConfig {
   const chatState = useChatStore.getState();
   const isActiveSession = chatState.activeSessionId === sessionId;
+  const model = isActiveSession ? chatState.currentModel : getSessionModel(sessionId);
+  const contextUsage = toRemoteContextUsage(
+    chatState.contextUsageBySession[sessionId] ?? getSessionContextUsage(sessionId),
+    model,
+  );
+  const compaction = useCompactionThresholdStore.getState();
+  const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow;
   return {
     // 活跃会话必须以当前运行时状态为准。持久化模型可能是旧版本在
     // 跨 Agent 切换时遗留的值，不能在模型目录为空时继续同步给远端客户端。
-    model: isActiveSession ? chatState.currentModel : getSessionModel(sessionId),
+    model,
     thinkingLevel: isActiveSession ? chatState.thinkingLevel : (getSessionThinking(sessionId) || "medium"),
     planModeEnabled,
     permissionMode,
     outputDetailLevel,
+    contextUsage,
+    contextCompactionThreshold: resolveSessionThreshold(compaction, sessionId, model, contextWindow),
+    contextCompactionMode: resolveCompactionMode(compaction.policies[sessionId], contextWindow),
     availableModels: isActiveSession ? chatState.availableModels : undefined,
   };
 }
@@ -679,6 +697,8 @@ export function useRemoteBridge({
       const general = settings.general && typeof settings.general === "object" && !Array.isArray(settings.general)
         ? settings.general as Record<string, unknown>
         : {};
+      // 阈值是 config 的同步字段，远程快照/推送前先填好缓存。
+      if (!cancelled) cacheContextCompactionThresholds(general);
       if (cancelled || overriddenByEvent) return;
       const enabled = general.planModeEnabled === true;
       const nextPermissionMode = normalizeAgentPermissionMode(general.permissionMode);
@@ -758,6 +778,38 @@ export function useRemoteBridge({
   }, [publish, publishSnapshot]);
 
   useEffect(() => {
+    // 原生能力和自定义阈值分别按会话、模型变化。只更新生效值有变化的会话。
+    const unsubscribe = useCompactionThresholdStore.subscribe((next, previous) => {
+      const chat = useChatStore.getState();
+      for (const project of useProjectStore.getState().projects) {
+        for (const { id } of project.sessions) {
+          const previousPolicy = previous.policies[id];
+          const nextPolicy = next.policies[id];
+          const modeChanged = previousPolicy?.mode !== nextPolicy?.mode;
+          if (!modeChanged && next.thresholds === previous.thresholds
+            && previousPolicy?.defaultThreshold === nextPolicy?.defaultThreshold
+            && previousPolicy?.maxDefaultThreshold === nextPolicy?.maxDefaultThreshold) continue;
+          const model = id === chat.activeSessionId ? chat.currentModel : getSessionModel(id);
+          const usage = chat.contextUsageBySession[id] ?? getSessionContextUsage(id);
+          const contextWindow = toRemoteContextUsage(usage, model)?.contextWindow ?? model?.contextWindow;
+          if (!modeChanged && resolveSessionThreshold(next, id, model, contextWindow)
+            === resolveSessionThreshold(previous, id, model, contextWindow)) continue;
+          publish({
+            type: "session.config",
+            sessionId: id,
+            config: buildSessionConfig(id, planModeRef.current, permissionModeRef.current, outputDetailLevelRef.current),
+          });
+        }
+      }
+    });
+    const unsubscribeNative = subscribeCompactionPolicies();
+    return () => {
+      unsubscribe();
+      unsubscribeNative();
+    };
+  }, [publish]);
+
+  useEffect(() => {
     const onSessionConfigUpdated = (event: Event) => {
       const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
       const sessionId = detail?.sessionId;
@@ -805,6 +857,7 @@ export function useRemoteBridge({
   useEffect(() => {
     let previousMessages = useChatStore.getState().sessionMessages;
     let previousQueues = useChatStore.getState().messageQueues;
+    let previousContextUsage = useChatStore.getState().contextUsageBySession;
     let previousCurrentModel = useChatStore.getState().currentModel;
     let previousThinking = useChatStore.getState().thinkingLevel;
     let previousModels = useChatStore.getState().availableModels;
@@ -861,6 +914,29 @@ export function useRemoteBridge({
           }
         }
         previousQueues = state.messageQueues;
+      }
+      // 上下文读数（含压缩后清空）也随会话配置同步给移动端，
+      // 移动端不再自己从消息里的 tokenUsage 反推。
+      if (state.contextUsageBySession !== previousContextUsage) {
+        const previousUsage = previousContextUsage;
+        const nextUsage = state.contextUsageBySession;
+        previousContextUsage = nextUsage;
+        const projects = useProjectStore.getState().projects;
+        const sessionIds = new Set([...Object.keys(previousUsage), ...Object.keys(nextUsage)]);
+        for (const sessionId of sessionIds) {
+          if (previousUsage[sessionId] === nextUsage[sessionId]) continue;
+          if (!getProjectForSession(projects, sessionId)) continue;
+          publish({
+            type: "session.config",
+            sessionId,
+            config: buildSessionConfig(
+              sessionId,
+              planModeRef.current,
+              permissionModeRef.current,
+              outputDetailLevelRef.current,
+            ),
+          });
+        }
       }
       if (
         state.currentModel !== previousCurrentModel ||

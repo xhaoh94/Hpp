@@ -2022,6 +2022,42 @@ body.mobile-questionnaire-resizing { cursor: row-resize; user-select: none; }
 .composer-info-row span { color: var(--muted); }
 .composer-info-row strong { font-weight: 650; font-variant-numeric: tabular-nums; text-align: right; }
 .composer-info-note { margin: 12px 0 0; color: var(--faint); font-size: 11px; line-height: 1.5; }
+.composer-usage-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.composer-compact-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.composer-compact-button:disabled { opacity: 0.5; }
+.composer-compact-button.is-compacting { color: var(--accent); }
+.composer-threshold {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.composer-threshold-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.composer-threshold-title strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.composer-threshold input[type="range"] {
+  width: 100%;
+  margin: 10px 0 0;
+  accent-color: var(--accent);
+}
 .composer-handoff-text {
   max-height: 46dvh;
   margin: 10px 0;

@@ -38,6 +38,7 @@ let planModeEnabled = false;
 let hostSystemPrompt = "";
 let activeQuery = null;
 let activeQueryPermissionMode = null;
+let compactionPercent;
 let queryGeneration = 0;
 let inputQueue = null;
 let activePromptId = null;
@@ -269,6 +270,7 @@ const buildSDKEnv = (provider) => {
   // Claude Code only treats 1/true/yes/on as enabled for boolean env flags.
   // This prevents settings.json from overriding the provider managed by Hpp.
   env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = "1";
+  if (compactionPercent !== undefined) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(compactionPercent);
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   env.DISABLE_AUTOUPDATER = "1";
   env.DISABLE_ERROR_REPORTING = "1";
@@ -1166,17 +1168,17 @@ const dismissPermissions = (message) => {
   pendingPermissions.clear();
 };
 
+const querySettingsKey = () => JSON.stringify([
+  permissionMode, planModeEnabled ? "plan" : "default", hostSystemPrompt, compactionPercent,
+]);
+
 const startQuery = async () => {
   const generation = ++queryGeneration;
   subagentResultEmittedKeys.clear();
   const queryPermissionMode = permissionMode;
   const queryPlanModeEnabled = planModeEnabled;
   const queryHostSystemPrompt = hostSystemPrompt;
-  const queryModeKey = JSON.stringify([
-    queryPermissionMode,
-    queryPlanModeEnabled ? "plan" : "default",
-    queryHostSystemPrompt,
-  ]);
+  const queryModeKey = querySettingsKey();
   inputQueue = new PushableInput();
   const sdkProvider = await prepareSDKProvider(activeProvider);
   if (generation !== queryGeneration) {
@@ -1386,6 +1388,7 @@ const init = async (command) => {
   isNewSession = !deferredFork && !canResume;
   activeProvider = normalizeConfig(command.config);
   currentModelId = activeProvider.modelId;
+  compactionPercent = undefined;
   pendingModelRestart = false;
   hostSystemPrompt = String(command.hostSystemPrompt || "").trim();
   subagentPromptScopes.clear();
@@ -1413,19 +1416,17 @@ const handleCommand = async (command) => {
         if (typeof command.hostSystemPrompt === "string") {
           hostSystemPrompt = command.hostSystemPrompt.trim();
         }
-        // 切过模型的话，到这里才重建 query：重建失败就走下面统一的 error
-        // 出口，前端会把它显示成「模型请求失败」。pending 保留，下次再试。
-        if (pendingModelRestart) {
+        // 环境变量只在 CLI 启动时读取。与模型、权限变更合并为一次重建，
+        // 通过原会话 ID 恢复历史。100% 移除提前压缩覆盖，保留 CLI 安全上限。
+        compactionPercent = Number.isFinite(command.contextCompactionThreshold)
+          && command.contextCompactionThreshold < 100
+          ? Math.max(10, Math.round(command.contextCompactionThreshold))
+          : undefined;
+        if (pendingModelRestart || activeQueryPermissionMode !== querySettingsKey()) {
           await restartQuery();
           pendingModelRestart = false;
         }
         if (!activeQuery || !inputQueue) throw new Error("Claude Agent SDK session is not initialized");
-        const queryModeKey = JSON.stringify([
-          permissionMode,
-          planModeEnabled ? "plan" : "default",
-          hostSystemPrompt,
-        ]);
-        if (activeQueryPermissionMode !== queryModeKey) await restartQuery();
         command.message = await buildActionMessage(command.action, command.message);
         resetCommandTracking();
         lastSettledPromptId = null;
@@ -1487,7 +1488,10 @@ const handleCommand = async (command) => {
         activeProvider = nextProvider;
         currentModelId = command.modelId;
         // 只记录，不调 SDK setModel、也不重建 query：切模型瞬间保持完全本地。
-        if (changed) pendingModelRestart = true;
+        if (changed) {
+          pendingModelRestart = true;
+          compactionPercent = undefined;
+        }
         send({ type: "model_changed", id: command.id, model: { id: command.modelId, provider: command.provider } });
         break;
       }

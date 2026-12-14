@@ -73,6 +73,12 @@ let currentModelId = null;
 let thinkingLevel = getDefaultThinkingLevel();
 let activePlanModeEnabled = false;
 let activeHostSystemPrompt = "";
+// undefined 表示不覆盖 CLI 配置，true 用原生默认值，false 关闭，数字指定百分比。
+let activeAsyncCompaction;
+let activeCompactionTokenLimit;
+let nativeCompactionMode;
+let loadedThreadCompaction = null;
+let reloadingThreadId = null;
 let configuredDeveloperInstructions = "";
 let configuredDeveloperInstructionsLoaded = false;
 let activePermissionMode = "auto";
@@ -110,7 +116,8 @@ let diffSourceSequence = 0;
 let latestTurnDiffSequence = 0;
 let itemFileChangeSequenceByPath = new Map();
 let anonymousFileChangeSequence = 0;
-let contextCompactionEmitted = false;
+// 新协议按 item.id 标识每一次压缩，旧协议只有回合级的 thread/compacted。
+let compactionNotice = null;
 let pendingUIRequest = null;
 let activeImageCleanups = [];
 let forkRequestActive = false;
@@ -339,7 +346,10 @@ const checkCodexExecutable = (candidate) => {
     encoding: "utf8",
     timeout: 5000,
   });
-  if (!result.error && result.status === 0) return { usable: true };
+  if (!result.error && result.status === 0) {
+    cachedCodexVersion = parseCodexVersion(result.stdout) ?? parseCodexVersion(result.stderr);
+    return { usable: true };
+  }
   const detail = [
     result.error?.message,
     result.stderr,
@@ -370,6 +380,55 @@ const resolveCodexExecutable = () => {
   }
 
   throw new Error("Unable to locate Codex CLI. Install it from Hpp Agent settings, use `npm install -g @openai/codex`, or set CODEX_PATH to the codex executable.");
+};
+
+/** Codex 0.163 起才有 features.async_compaction；未知版本宁可不开，避免旧 app-server 拒绝配置。 */
+let cachedCodexVersion = undefined;
+const parseCodexVersion = (text) => {
+  const match = String(text || "").match(/\bv?(\d+)\.(\d+)\.(\d+)\b/i);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+};
+
+const getCodexVersion = () => {
+  if (cachedCodexVersion !== undefined) return cachedCodexVersion;
+  cachedCodexVersion = null;
+  try {
+    const executable = resolveCodexExecutable();
+    if (cachedCodexVersion) return cachedCodexVersion;
+    const invocation = getCodexCommandInvocation(executable, ["--version"]);
+    const result = spawnSync(invocation.command, invocation.args, {
+      env: process.env,
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    cachedCodexVersion = parseCodexVersion(`${result.stdout || ""}\n${result.stderr || ""}`);
+  } catch {
+    cachedCodexVersion = null;
+  }
+  return cachedCodexVersion;
+};
+
+const supportsCompactionConfig = () => {
+  const version = getCodexVersion();
+  if (!version) return false;
+  const [major, minor, patch] = version;
+  return major > 0 || minor > 163 || (minor === 163 && patch >= 0);
+};
+
+// 与 Codex ProviderCapabilities::from_config 一致。仅支持 Responses 并不代表
+// 渠道能接收 compaction_trigger。显式声明优先，绝不替第三方渠道强开 V2。
+const resolveCompactionMode = (config) => {
+  if (!isRecord(config)) return undefined;
+  const profile = config.profiles?.[config.profile];
+  const budget = profile?.features?.token_budget ?? config.features?.token_budget;
+  if (budget === true || budget?.enabled === true) return undefined;
+  const providerId = profile?.model_provider || config.model_provider || "openai";
+  const provider = config.model_providers?.[providerId];
+  const remote = provider?.capabilities?.remote_compaction;
+  if (remote != null) return remote === "v2" ? "background" : "token-limit";
+  const isAzure = /^azure$/i.test(provider?.name || "")
+    || /openai\.azure\.|cognitiveservices\.azure\.|aoai\.azure\.|azure-api\.|azurefd\.|windows\.net\/openai/i.test(provider?.base_url || "");
+  return providerId === "openai" || provider?.name === "OpenAI" || isAzure ? "background" : "token-limit";
 };
 
 const startAppServer = async () => {
@@ -858,7 +917,7 @@ const getTurnDeveloperInstructions = () => {
   return [PLAN_MODE_INSTRUCTIONS, hostInstructions].filter(Boolean).join("\n\n");
 };
 
-const refreshConfiguredDeveloperInstructions = async () => {
+const loadRuntimeConfig = async () => {
   if (configuredDeveloperInstructionsLoaded) return;
   configuredDeveloperInstructionsLoaded = true;
   configuredDeveloperInstructions = "";
@@ -870,6 +929,7 @@ const refreshConfiguredDeveloperInstructions = async () => {
     if (typeof result?.config?.developer_instructions === "string") {
       configuredDeveloperInstructions = result.config.developer_instructions.trim();
     }
+    if (supportsCompactionConfig()) nativeCompactionMode = resolveCompactionMode(result?.config);
   } catch {
     // Older app-server versions may not implement config/read. Host guidance
     // must still work, even when existing developer instructions cannot be
@@ -896,6 +956,21 @@ const buildThreadParams = () => {
         }
       : {}),
   };
+  if (activeAsyncCompaction !== undefined) {
+    config.features = {
+      async_compaction: activeAsyncCompaction === false
+        ? false
+        : {
+            enabled: true,
+            ...(typeof activeAsyncCompaction === "number"
+              ? { model_async_compact_threshold_percent: activeAsyncCompaction }
+              : {}),
+          },
+    };
+  }
+  if (activeCompactionTokenLimit !== undefined) {
+    config.model_auto_compact_token_limit = activeCompactionTokenLimit;
+  }
   const params = {
     cwd: projectPath,
     sandbox: askPermissionEnabled
@@ -938,6 +1013,7 @@ const startThread = async () => {
   threadId = result?.thread?.id;
   activeThreadId = threadId;
   if (!threadId) throw new Error("Codex app-server did not return a thread id");
+  loadedThreadCompaction = { threadId, setting: activeAsyncCompaction, limit: activeCompactionTokenLimit };
   send({ type: "session_file_path", sessionFilePath: threadId, threadId });
   return threadId;
 };
@@ -945,19 +1021,33 @@ const startThread = async () => {
 const ensureThread = async () => {
   await startAppServer();
   if (threadId) {
+    const target = threadId;
+    // 已加载的线程会接受 resume 却忽略 config。仅阈值变化时先释放订阅，
+    // 再从同一个 rollout 恢复，等待两次 RPC 完成后才允许发出下一轮输入。
+    const reload = loadedThreadCompaction?.threadId === target
+      && (loadedThreadCompaction.setting !== activeAsyncCompaction
+        || loadedThreadCompaction.limit !== activeCompactionTokenLimit);
     try {
+      if (reload) {
+        reloadingThreadId = target;
+        await rpcRequest("thread/unsubscribe", { threadId: target }, 10000);
+      }
       const result = await rpcRequest("thread/resume", {
-        threadId,
+        threadId: target,
         ...buildThreadParams(),
       });
-      threadId = result?.thread?.id || threadId;
+      threadId = result?.thread?.id || target;
       activeThreadId = threadId;
+      loadedThreadCompaction = { threadId, setting: activeAsyncCompaction, limit: activeCompactionTokenLimit };
       send({ type: "session_file_path", sessionFilePath: threadId, threadId });
       return threadId;
     } catch (error) {
-      if (!isMissingThreadRolloutError(error)) throw error;
+      // 重配失败时不能静默切到空白会话，保留原线程供重试。
+      if (reload || !isMissingThreadRolloutError(error)) throw error;
       threadId = null;
       activeThreadId = null;
+    } finally {
+      reloadingThreadId = null;
     }
   }
 
@@ -1003,7 +1093,7 @@ const resetTurnState = () => {
   latestTurnDiffSequence = 0;
   itemFileChangeSequenceByPath = new Map();
   anonymousFileChangeSequence = 0;
-  contextCompactionEmitted = false;
+  compactionNotice = null;
   interruptedTurnIds = new Set();
 };
 
@@ -1915,12 +2005,13 @@ const handleItem = (item, phase, lifecycle) => {
       });
       break;
     case "contextCompaction":
-      if (!contextCompactionEmitted) {
-        contextCompactionEmitted = true;
-        send({
-          type: "context_compaction",
-          id: item.id,
-        });
+      // 生成后台摘要期间仍可继续工作。等新上下文真正就绪再清除用量，
+      // 同回合内的多次压缩由 completedItemIds 分别去重。
+      if (phase === "completed") {
+        if (compactionNotice !== "legacy") {
+          send({ type: "context_compaction", id: item.id, phase: "completed" });
+        }
+        compactionNotice = "item";
       }
       break;
     case "collabAgentToolCall":
@@ -2065,7 +2156,8 @@ const handleServerNotification = (method, params) => {
       const deltaOutputTokens = outputTokens - tokenUsageTurnBaseline.outputTokens;
       const deltaCachedInputTokens = cachedInputTokens - tokenUsageTurnBaseline.cachedInputTokens;
       tokenUsageTurnBaseline = { inputTokens, outputTokens, cachedInputTokens };
-      if (deltaInputTokens <= 0 && deltaOutputTokens <= 0) break;
+      // 原生压缩后同一回合的输入可能骤降，即使没有正增量也要更新上下文圆环。
+      if (deltaInputTokens === 0 && deltaOutputTokens <= 0) break;
       send({
         type: "token_usage",
         inputTokens: Math.max(0, deltaInputTokens),
@@ -2201,10 +2293,11 @@ const handleServerNotification = (method, params) => {
       });
       break;
     case "thread/compacted": {
+      if (shouldIgnoreTurnNotification(params) || (params.threadId && params.threadId !== threadId)) break;
       const compactionId = `${params.threadId || threadId || "thread"}:${params.turnId || "turn"}`;
-      if (!contextCompactionEmitted) {
-        contextCompactionEmitted = true;
-        send({ type: "context_compaction", id: compactionId });
+      if (!compactionNotice) {
+        compactionNotice = "legacy";
+        send({ type: "context_compaction", id: compactionId, phase: "completed" });
       }
       break;
     }
@@ -2238,6 +2331,7 @@ const handleServerNotification = (method, params) => {
       break;
     }
     case "thread/closed":
+      if (reloadingThreadId && params.threadId === reloadingThreadId) break;
       if (params.threadId && params.threadId === threadId) {
         threadId = null;
         activeThreadId = null;
@@ -2302,6 +2396,21 @@ const runPrompt = async (command) => {
   activePermissionMode = ["ask", "auto", "full-access"].includes(command.permissionMode)
     ? command.permissionMode
     : "auto";
+  activeAsyncCompaction = undefined;
+  activeCompactionTokenLimit = undefined;
+  if (nativeCompactionMode === "background") {
+    const percent = command.contextCompactionThreshold;
+    if (command.contextCompactionThresholdCustom === false) {
+      activeAsyncCompaction = true;
+    } else if (Number.isFinite(percent)) {
+      activeAsyncCompaction = percent >= 100 ? false : Math.max(1, Math.round(percent));
+    }
+  } else if (nativeCompactionMode === "token-limit"
+    && command.contextCompactionThreshold < 100
+    && Number.isSafeInteger(command.contextCompactionTokenLimit)
+    && command.contextCompactionTokenLimit > 0) {
+    activeCompactionTokenLimit = command.contextCompactionTokenLimit;
+  }
   resetTurnState();
   send({ type: "accepted", id: command.id });
   startStream();
@@ -2312,7 +2421,7 @@ const runPrompt = async (command) => {
     registerActiveImageCleanup(imagePayload.cleanup);
     const actionInput = await resolveActionInput(command.action);
     await startAppServer();
-    if (activeHostSystemPrompt) await refreshConfiguredDeveloperInstructions();
+    if (activeHostSystemPrompt) await loadRuntimeConfig();
     const nextThreadId = await ensureThread();
     if (!promptRunning || activePromptId !== command.id) return;
     const result = await rpcRequest("turn/start", {
@@ -2471,7 +2580,13 @@ const init = async ({ projectPath: cwd, sessionFilePath, hostSystemPrompt }) => 
   threadId = sessionFilePath || null;
   activeThreadId = threadId;
   await startAppServer();
-  send({ type: "ready", sessionFilePath: threadId });
+  if (supportsCompactionConfig()) await loadRuntimeConfig();
+  send({
+    type: "ready",
+    sessionFilePath: threadId,
+    nativeCompactionMode,
+    nativeAutoCompactionSupported: nativeCompactionMode === "background",
+  });
 };
 
 const disposeSession = async () => {
@@ -2488,6 +2603,11 @@ const disposeSession = async () => {
   configuredDeveloperInstructions = "";
   configuredDeveloperInstructionsLoaded = false;
   activePermissionMode = "auto";
+  activeAsyncCompaction = undefined;
+  activeCompactionTokenLimit = undefined;
+  nativeCompactionMode = undefined;
+  loadedThreadCompaction = null;
+  reloadingThreadId = null;
   pendingUIRequest = null;
   resetTurnState();
   await cleanupActiveImages();

@@ -18,11 +18,13 @@ const log = async (message) => {
 };
 
 if (process.argv.includes("--version")) {
-  process.stdout.write("codex-cli 0.0.0-test\\n");
+  process.stdout.write(process.env.FAKE_CODEX_VERSION || "codex-cli 0.0.0-test\\n");
   process.exit(0);
 }
 
 let releaseCompact = null;
+let loaded = false;
+let effectiveCompaction;
 const input = createInterface({ input: process.stdin });
 input.on("line", async (line) => {
   if (!line.trim()) return;
@@ -80,6 +82,8 @@ input.on("line", async (line) => {
     }
     write({ id: message.id, result: { config: {
       developer_instructions: process.env.FAKE_CODEX_DEVELOPER_INSTRUCTIONS || null,
+      model_provider: null,
+      ...JSON.parse(process.env.FAKE_CODEX_CONFIG || "{}"),
     } } });
     return;
   }
@@ -89,6 +93,17 @@ input.on("line", async (line) => {
       { name: "disabled", path: "/private/disabled/SKILL.md", enabled: false }
     ] }] } });
     return;
+  }
+  if (message.method === "thread/unsubscribe") {
+    loaded = false;
+    write({ method: "thread/closed", params: { threadId: message.params.threadId } });
+    write({ id: message.id, result: { status: "unsubscribed" } });
+    return;
+  }
+  // 真实 app-server 对已加载线程的 resume 只恢复订阅，会忽略新配置。
+  if (!loaded && ["thread/start", "thread/resume"].includes(message.method)) {
+    loaded = true;
+    effectiveCompaction = message.params.config?.features?.async_compaction;
   }
   if (message.method === "thread/start") {
     write({ id: message.id, result: { thread: { id: "thread-1" } } });
@@ -115,8 +130,25 @@ input.on("line", async (line) => {
     return;
   }
   if (message.method === "turn/start") {
+    if (effectiveCompaction !== undefined) await log({ marker: "effective", value: effectiveCompaction });
     write({ id: message.id, result: { turn: { id: "turn-1" } } });
     write({ method: "turn/started", params: { threadId: "thread-1", turn: { id: "turn-1" } } });
+    if (process.env.FAKE_CODEX_AUTO_COMPACT === "1") {
+      const turn = { threadId: "thread-1", turnId: "turn-1" };
+      const items = ["compact-a", "compact-b"].map((id) => ({ id, type: "contextCompaction" }));
+      const usage = (inputTokens) => write({ method: "thread/tokenUsage/updated", params: {
+        ...turn, tokenUsage: { last: { inputTokens, outputTokens: 10 }, modelContextWindow: 100000 }
+      } });
+      for (const item of items) {
+        write({ method: "item/started", params: { ...turn, item } });
+        usage(70000);
+        write({ method: "item/completed", params: { ...turn, item } });
+        write({ method: "thread/compacted", params: turn });
+        usage(9000);
+      }
+      write({ method: "turn/completed", params: { threadId: turn.threadId, turn: { id: turn.turnId, status: "completed", items } } });
+      return;
+    }
     if (process.env.FAKE_CODEX_WARNINGS === "1") {
       // 回合进行中的告警：要显示，而且字段名不同（summary）也要读到。同文本发两次用于验证去重。
       const notice = { method: "guardianWarning", params: {
@@ -497,6 +529,142 @@ describe("Codex worker protocol", () => {
       });
   });
 
+  it("enables Codex background compaction with the Hpp threshold", async () => {
+    const worker = startWorker(commandPath, tempRoot, logPath, {
+      FAKE_CODEX_VERSION: "codex-cli 0.172.0\n",
+    });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    const ready = await worker.waitFor((message) => message.type === "ready");
+    expect(ready.nativeAutoCompactionSupported).toBe(true);
+
+    worker.send({
+      id: "async-compact",
+      type: "prompt",
+      message: "hello",
+      contextCompactionThreshold: 40,
+      contextCompactionThresholdCustom: true,
+    });
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "async-compact");
+
+    const calls = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(calls.find((call) => call.method === "thread/start")?.params?.config)
+      .toMatchObject({
+        features: {
+          async_compaction: {
+            enabled: true,
+            model_async_compact_threshold_percent: 40,
+          },
+        },
+      });
+  });
+
+  it("turns Codex background compaction off again when Hpp disables early compaction", async () => {
+    const worker = startWorker(commandPath, tempRoot, logPath, {
+      FAKE_CODEX_VERSION: "codex-cli 0.172.0\n",
+    });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    await worker.waitFor((message) => message.type === "ready");
+
+    worker.send({
+      id: "first",
+      type: "prompt",
+      message: "hello",
+      contextCompactionThreshold: 40,
+      contextCompactionThresholdCustom: true,
+    });
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "first");
+    worker.send({
+      id: "second",
+      type: "prompt",
+      message: "hello again",
+      contextCompactionThreshold: 100,
+      contextCompactionThresholdCustom: true,
+    });
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "second");
+
+    const calls = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const resume = [...calls].reverse().find((call) => call.method === "thread/resume");
+    expect(resume?.params?.config?.features?.async_compaction).toBe(false);
+    expect(resume?.params.threadId).toBe("thread-1");
+    expect(calls.filter((call) => call.method === "thread/start")).toHaveLength(1);
+    expect(calls.filter((call) => call.method === "thread/unsubscribe")).toHaveLength(1);
+    expect(calls.filter((call) => call.marker === "effective").map((call) => call.value))
+      .toEqual([{ enabled: true, model_async_compact_threshold_percent: 40 }, false]);
+    expect(worker.messages.some((m) => m.type === "agent_disconnected")).toBe(false);
+  });
+
+  it.each(["0.162.0", "unknown", "0.163.0"])("按实际版本启用默认压缩，设置不变时保持订阅（%s）", async (version) => {
+    const worker = startWorker(commandPath, tempRoot, logPath, { FAKE_CODEX_VERSION: version });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    const ready = await worker.waitFor((m) => m.type === "ready");
+    expect(ready.nativeAutoCompactionSupported).toBe(version === "0.163.0");
+    for (const id of ["one", "two"]) {
+      worker.send({ id, type: "prompt", message: "hello", contextCompactionThreshold: 40, contextCompactionThresholdCustom: false });
+      await worker.waitFor((m) => m.type === "prompt_done" && m.id === id);
+    }
+    const calls = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(calls.some((call) => call.method === "thread/unsubscribe")).toBe(false);
+    expect(calls.filter((call) => call.marker === "effective")).toHaveLength(version === "0.163.0" ? 2 : 0);
+  });
+
+  it.each([
+    ["普通渠道", { model_provider: "relay", model_providers: { relay: { name: "Relay" } } }, "token-limit"],
+    ["显式禁用 V2", { model_providers: { openai: { capabilities: { remote_compaction: "unsupported" } } } }, "token-limit"],
+    ["配置档启用 V2", {
+      profile: "work", profiles: { work: { model_provider: "relay" } }, model_provider: "local",
+      model_providers: { relay: { capabilities: { remote_compaction: "v2" } } },
+    }, "background"],
+    ["开启 token_budget", { features: { token_budget: true } }, undefined],
+    ["无法读取配置", null, undefined],
+  ] as const)("按实际渠道选择原生压缩方式（%s）", async (_, config, mode) => {
+    const worker = startWorker(commandPath, tempRoot, logPath, {
+      FAKE_CODEX_VERSION: "0.177.4", FAKE_CODEX_CONFIG: JSON.stringify(config),
+      FAKE_CODEX_CONFIG_READ_ERROR: config ? "0" : "1",
+    });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    const ready = await worker.waitFor((m) => m.type === "ready");
+    expect(ready.nativeCompactionMode).toBe(mode);
+    const limits = [40_000, 40_000, 60_000, undefined];
+    for (const [i, limit] of limits.entries()) {
+      const id = String(i);
+      worker.send({ id, type: "prompt", message: "test", contextCompactionThreshold: limit ? limit / 1000 : 100,
+        contextCompactionThresholdCustom: true, contextCompactionTokenLimit: limit });
+      await worker.waitFor((m) => m.type === "prompt_done" && m.id === id);
+    }
+    const calls = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const configs = calls.filter((c) => ["thread/start", "thread/resume"].includes(c.method)).map((c) => c.params.config);
+    expect(configs.map((c) => c?.model_auto_compact_token_limit)).toEqual(mode === "token-limit" ? limits : limits.map(() => undefined));
+    expect(configs.some((c) => c?.features?.async_compaction !== undefined)).toBe(mode === "background");
+    expect(calls.filter((c) => c.method === "thread/unsubscribe")).toHaveLength(mode ? 2 : 0);
+    expect(calls.filter((c) => c.method === "thread/start")).toHaveLength(1);
+  });
+
+  it("uses Codex's own 65% default when Hpp has no custom threshold", async () => {
+    const worker = startWorker(commandPath, tempRoot, logPath, {
+      FAKE_CODEX_VERSION: "codex-cli 0.172.0\n",
+    });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    await worker.waitFor((message) => message.type === "ready");
+
+    worker.send({
+      id: "default-threshold",
+      type: "prompt",
+      message: "hello",
+      contextCompactionThreshold: 40,
+      contextCompactionThresholdCustom: false,
+    });
+    await worker.waitFor((message) => message.type === "prompt_done" && message.id === "default-threshold");
+
+    const calls = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const config = calls.find((call) => call.method === "thread/start")?.params?.config;
+    expect(config?.features).toEqual({ async_compaction: { enabled: true } });
+  });
+
   it.each(["modern", "failure", "legacy"])("等待所属压缩回合的终态后才接收下一条输入（%s）", async (mode) => {
     const worker = startWorker(commandPath, tempRoot, logPath, { FAKE_CODEX_COMPACT: mode });
     children.push(worker.child);
@@ -541,6 +709,20 @@ describe("Codex worker protocol", () => {
         id: "ui-missing",
         error: "Unknown Codex UI request: missing-request",
       });
+  });
+
+  it("同回合多次后台压缩只在完成时逐次通知，压缩后的用量下降也会下发", async () => {
+    const worker = startWorker(commandPath, tempRoot, logPath, {
+      FAKE_CODEX_VERSION: "0.177.4", FAKE_CODEX_AUTO_COMPACT: "1",
+    });
+    children.push(worker.child);
+    worker.send({ id: "init", type: "init", projectPath: tempRoot });
+    await worker.waitFor((message) => message.type === "ready");
+    worker.send({ id: "prompt", type: "prompt", message: "hello", contextCompactionThreshold: 65 });
+    await worker.waitFor((message) => message.type === "prompt_done");
+    expect(worker.messages.filter((m) => m.type === "context_compaction" || m.type === "token_usage")
+      .map((m) => m.type === "context_compaction" ? [m.id, m.phase] : m.contextTokens))
+      .toEqual([70000, ["compact-a", "completed"], 9000, 70000, ["compact-b", "completed"], 9000]);
   });
 
   it("streams plan deltas and context compaction notifications", async () => {

@@ -2051,6 +2051,8 @@ export class AgentPluginRegistry {
     let idleStateRevision = 0;
     let idleRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     let backendIdleSupported: boolean | null = null;
+    let nativeCompactionMode: AgentBackend["nativeCompactionMode"];
+    let sentCompactionLimit = false;
     let disposed = false;
     let turnSequence = 0;
     let backendId = "";
@@ -2365,9 +2367,23 @@ export class AgentPluginRegistry {
         currentWindow = win;
       },
       async init(projectPath, existingSessionFilePath, initOptions) {
+        nativeCompactionMode = undefined;
+        sentCompactionLimit = false;
         await pluginProcess.backendCall(backendId, "init", [projectPath, existingSessionFilePath, initOptions]);
-        sessionFilePath = await pluginProcess.backendCall(backendId, "sessionFilePath") as string | null;
+        const [path, native] = await Promise.all([
+          pluginProcess.backendCall(backendId, "sessionFilePath"),
+          capabilities.compact && pluginProcess.backendCall(backendId, "nativeCompactionMode"),
+        ]);
+        sessionFilePath = path as string | null;
+        if (native === "background" || native === "inline" || native === "token-limit") nativeCompactionMode = native;
         await refreshIdleFromBackend();
+      },
+      get nativeCompactionMode() {
+        return disposed ? undefined : nativeCompactionMode;
+      },
+      get prefersNativeAutoCompaction() {
+        // 首轮还没有窗口时无法把百分比折成 token，仍须让 Hpp 在回合结束时兜底。
+        return !disposed && (nativeCompactionMode === "token-limit" ? sentCompactionLimit : !!nativeCompactionMode);
       },
       isIdle: () => idle,
       async refreshIdle() {
@@ -2380,6 +2396,7 @@ export class AgentPluginRegistry {
         return idle;
       },
       async sendMessage(message, images, sendOptions) {
+        sentCompactionLimit = !!sendOptions?.contextCompactionTokenLimit;
         activeLifecycleRevision = `${backendId}:${lifecycleInstanceScope}:${++turnSequence}`;
         independentCompactionActive = false;
         activeLifecycleTerminalSeen = false;

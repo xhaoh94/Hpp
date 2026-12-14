@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { SessionCompactionPolicies } from "../shared/context-compaction-threshold";
 import type {
   AgentEvent,
   AgentCompactionConfig,
@@ -483,8 +484,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("agent:getModels", sessionId, agentId),
   agentListActions: (sessionId?: string, options?: AgentActionListOptions) =>
     ipcRenderer.invoke("agent:listActions", sessionId, options),
-  agentSetModel: (provider: string, modelId: string, sessionId?: string) =>
-    ipcRenderer.invoke("agent:setModel", provider, modelId, sessionId),
+  agentSetModel: (provider: string, modelId: string, sessionId?: string, contextWindow?: number) =>
+    ipcRenderer.invoke("agent:setModel", provider, modelId, sessionId, contextWindow),
   /** 只登记会话当前模型（不切换后端），让主进程能按「渠道 + 模型」解析压缩阈值。 */
   agentSyncSessionModel: (sessionId: string, provider: string, modelId: string) =>
     ipcRenderer.invoke("agent:syncSessionModel", sessionId, provider, modelId),
@@ -498,6 +499,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("agent:setThinkingLevel", level, sessionId),
   agentCompactSession: (sessionId?: string) =>
     ipcRenderer.invoke("agent:compactSession", sessionId),
+  agentGetCompactionPolicies: () => ipcRenderer.invoke("agent:getCompactionPolicies"),
+  onCompactionPolicies: (callback: (values: SessionCompactionPolicies) => void) => {
+    const handler = (_event: unknown, values: SessionCompactionPolicies) => callback(values);
+    ipcRenderer.on("agent:compactionPolicies", handler);
+    return () => ipcRenderer.removeListener("agent:compactionPolicies", handler);
+  },
   agentSetCompactionThreshold: (
     percent: number,
     target?: { sessionId?: string; model?: { provider: string; id: string } },

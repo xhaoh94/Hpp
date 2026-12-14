@@ -12,6 +12,13 @@ interface OpenCodeInternals {
   activeCompactionSignature: string;
   syncedModelKey: string | null;
   runtimeConfigPath: string | null;
+  sessionId: string;
+  compactionMode?: "background" | "inline";
+  thresholdPercent?: number;
+  startSSEListener: () => Promise<void>;
+  eventSource: { destroy: () => void };
+  finishTurn: () => void;
+  httpPost: () => Promise<unknown>;
   httpSend: (method: string, paths: string | string[], data?: unknown) => Promise<unknown>;
   init: (...args: unknown[]) => Promise<void>;
   getModels: () => Promise<unknown[]>;
@@ -38,6 +45,72 @@ function makeAgent(protocolId: "v1" | "v2") {
 }
 
 describe("OpenCode model switch", () => {
+  it("在首条输入前重载，阈值不变不重载，运行中不能重载", async () => {
+    const { agent, internals } = makeAgent("v2");
+    internals.compactionMode = "background";
+    internals.sessionId = "existing-session";
+    internals.startSSEListener = vi.fn(async () => {
+      internals.eventSource = { destroy: vi.fn() };
+    });
+    internals.httpPost = vi.fn(async () => ({ data: { id: "test" } }));
+    const send = (percent: number) => agent.sendMessage("hello", undefined, { contextCompactionThreshold: percent });
+    await send(40);
+    expect(internals.thresholdPercent).toBe(40);
+    expect(internals.httpSend).toHaveBeenCalledWith("POST", "/api/location/reload");
+    expect(vi.mocked(internals.httpSend).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(internals.startSSEListener).mock.invocationCallOrder[0]);
+    await expect(send(60)).rejects.toThrow("SESSION_BUSY");
+    internals.finishTurn();
+    await send(40);
+    internals.finishTurn();
+    await send(100);
+    internals.finishTurn();
+    expect(internals.thresholdPercent).toBe(100);
+    expect(vi.mocked(internals.httpSend).mock.calls.filter(([, path]) => path === "/api/location/reload")).toHaveLength(2);
+    expect(agent.sessionFilePath).toBe("existing-session");
+    expect(internals.init).not.toHaveBeenCalled();
+  });
+
+  it("重载期间拦住并发发送，用户停止后即使重载完成也不提交消息", async () => {
+    const { agent, internals } = makeAgent("v2");
+    internals.compactionMode = "background";
+    internals.sessionId = "existing-session";
+    let finishReload!: () => void;
+    const pending = new Promise<void>((resolve) => { finishReload = resolve; });
+    internals.httpSend = vi.fn(() => pending);
+    internals.httpPost = vi.fn();
+    internals.startSSEListener = vi.fn();
+    const send = () => agent.sendMessage("hello", undefined, { contextCompactionThreshold: 40 });
+    const first = send();
+    expect(agent.isIdle()).toBe(false);
+    await expect(send()).rejects.toThrow("SESSION_BUSY");
+    await agent.abort();
+    finishReload();
+    await first;
+    expect(internals.startSSEListener).not.toHaveBeenCalled();
+    expect(internals.httpPost).not.toHaveBeenCalled();
+    expect(agent.isIdle()).toBe(true);
+    expect(agent.sessionFilePath).toBe("existing-session");
+  });
+
+  it("重载和恢复同时失败时不发送本轮，保留旧阈值供重试", async () => {
+    const { agent, internals } = makeAgent("v2");
+    internals.compactionMode = "background";
+    internals.thresholdPercent = 40;
+    internals.sessionId = "existing-session";
+    internals.httpSend = vi.fn().mockRejectedValue(new Error("reload failed"));
+    internals.init = vi.fn(async () => {
+      internals.sessionId = "";
+      throw new Error("restore failed");
+    });
+    internals.httpPost = vi.fn();
+    await expect(agent.sendMessage("hello", undefined, { contextCompactionThreshold: 70 })).rejects.toThrow("restore failed");
+    expect(internals.init).toHaveBeenCalledWith("C:/Project/Hpp", "existing-session", expect.anything());
+    expect(internals.thresholdPercent).toBe(40);
+    expect(agent.sessionFilePath).toBe("existing-session");
+    expect(internals.httpPost).not.toHaveBeenCalled();
+  });
+
   it("reloads V2 configuration in place instead of restarting the server", async () => {
     const { agent, internals } = makeAgent("v2");
 

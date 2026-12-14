@@ -1,3 +1,4 @@
+import type { SessionCompactionPolicies } from "@shared/context-compaction-threshold";
 import type {
   AgentEvent,
   AgentPendingUIEventSnapshot,
@@ -546,7 +547,10 @@ export interface ElectronAPI {
   agentReloadConfig: (agentId: string, sessionId?: string) => Promise<AgentReloadConfigResult>;
   agentSetCompactionConfig: (config: AgentCompactionConfig) => Promise<AgentCompactionConfigResult>;
   agentSetAgentCompactionConfig: (agentId: string, config: AgentCompactionConfig) => Promise<AgentCompactionConfigResult>;
-  /** 更新智能压缩阈值（%）：用量到达窗口该比例、回合结束时由主进程统一触发压缩。 */
+  /** 由已初始化的后端提供，未声明原生默认值的会话按窗口换算。 */
+  agentGetCompactionPolicies: () => Promise<SessionCompactionPolicies>;
+  onCompactionPolicies: (callback: (values: SessionCompactionPolicies) => void) => () => void;
+  /** 更新当前渠道和模型的智能压缩阈值。 */
   agentSetCompactionThreshold: (
     percent: number,
     target?: { sessionId?: string; model?: { provider: string; id: string } },
@@ -624,7 +628,7 @@ export interface ElectronAPI {
   agentStopSubagent?: (sessionId: string | undefined, taskId: string) => Promise<{ success: boolean; stopped?: boolean; error?: string }>;
   agentGetModels: (sessionId?: string, agentId?: string) => Promise<AgentModel[]>;
   agentListActions: (sessionId?: string, options?: AgentActionListOptions) => Promise<AgentActionCatalogEntry[]>;
-  agentSetModel: (provider: string, modelId: string, sessionId?: string) => Promise<{ success: boolean; error?: string }>;
+  agentSetModel: (provider: string, modelId: string, sessionId?: string, contextWindow?: number) => Promise<{ success: boolean; error?: string }>;
   agentSetThinkingLevel: (level: string, sessionId?: string) => Promise<{ success: boolean; error?: string }>;
   /** 手动触发一次上下文压缩；由各 Agent 自己的压缩流程完成。 */
   agentCompactSession: (sessionId?: string) => Promise<{ success: boolean; error?: string }>;

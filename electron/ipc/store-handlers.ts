@@ -13,6 +13,7 @@ import {
   type SessionSearchHit,
 } from "../../shared/session-export";
 import { MAX_SLUG_LENGTH } from "../../shared/text-limits";
+import { CONTEXT_COMPACTION_THRESHOLDS_KEY } from "../../shared/context-compaction-threshold";
 import { getHppDataDir } from "../utils/hpp-data-dir";
 import { queueNamedWrite } from "../utils/write-queue";
 
@@ -614,11 +615,30 @@ async function ensureDataDir() {
 }
 
 async function readStoreFile(filePath: string): Promise<unknown> {
+  const readJson = async (path: string) => JSON.parse((await readFile(path, "utf-8")).replace(/^\uFEFF/, ""));
   try {
-    return JSON.parse(await readFile(filePath, "utf-8"));
+    return await readJson(filePath);
   } catch {
-    return JSON.parse(await readFile(`${filePath}.bak`, "utf-8"));
+    return readJson(`${filePath}.bak`);
   }
+}
+
+// 阈值由 agent:setCompactionThreshold 单独写入。通用设置页可能早在排队之前
+// 就读过 settings，必须在写队列内保留这期间其他会话已保存的整张阈值表。
+async function preserveCompactionThresholds(filePath: string, data: unknown): Promise<unknown> {
+  if (!isRecord(data)) return data;
+  let saved: unknown;
+  try {
+    saved = await readStoreFile(filePath);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return data;
+    throw error;
+  }
+  if (!isRecord(saved) || !isRecord(saved.general)) return data;
+  const thresholds = saved.general[CONTEXT_COMPACTION_THRESHOLDS_KEY];
+  if (!isRecord(thresholds)) return data;
+  const general = isRecord(data.general) ? data.general : {};
+  return { ...data, general: { ...general, [CONTEXT_COMPACTION_THRESHOLDS_KEY]: thresholds } };
 }
 
 async function writeStoreFile(filePath: string, json: string): Promise<void> {
@@ -844,7 +864,9 @@ export function registerStoreHandlers() {
     try {
       await ensureDataDir();
       const filePath = getStoreFilePath(key);
-      return await readStoreFile(filePath);
+      return key === "settings"
+        ? await queueNamedWrite(key, () => readStoreFile(filePath))
+        : await readStoreFile(filePath);
     } catch {
       return null;
     }
@@ -866,8 +888,10 @@ export function registerStoreHandlers() {
         await ensureDataDir();
         const filePath = getStoreFilePath(key);
         // 消息已迁到 SQLite，剩下的都是小配置，统一缩进便于人工排查。
-        const json = JSON.stringify(data, null, 2);
-        await queueStoreWrite(key, () => writeStoreFile(filePath, json));
+        await queueStoreWrite(key, async () => {
+          const next = key === "settings" ? await preserveCompactionThresholds(filePath, data) : data;
+          await writeStoreFile(filePath, JSON.stringify(next, null, 2));
+        });
         return { success: true };
       } catch (err: unknown) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };

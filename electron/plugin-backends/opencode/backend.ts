@@ -52,6 +52,7 @@ interface AgentModel {
 }
 
 interface AgentSendOptions {
+  contextCompactionThreshold?: number;
   planModeEnabled?: boolean;
   clientMessageId?: string;
   displayMessage?: string;
@@ -522,11 +523,22 @@ function getOpenCodeCompactionVariant(config: AgentCompactionConfig): string | u
   return config.thinkingLevel;
 }
 
+// 早期 v2 的配置校验会拒绝未知字段。2.3.0 支持 buffer，2.3.1 起有 background。
+export function getOpenCodeCompactionMode(version: string | undefined, source?: string) {
+  const match = version?.match(/\bv?(\d+)\.(\d+)\.(\d+)\b/i);
+  if (!match || Number(match[1]) !== 2 || Number(match[2]) < 3) return undefined;
+  const settings = asRecord(parseOpenCodeConfigContent(source).compaction);
+  if (settings.auto === false) return undefined;
+  if (Number(match[2]) === 3 && Number(match[3]) === 0) return "inline";
+  return settings.background === false ? "inline" : "background";
+}
+
 export function buildOpenCodeConfigContent(
   source: string | undefined,
   value: unknown,
   currentModel?: { provider: string; id: string } | null,
   protocolId: "v1" | "v2" = "v1",
+  threshold?: { percent: number; mode: "background" | "inline" },
 ): string {
   const config = normalizeAgentCompactionConfig(value);
   const parsed = parseOpenCodeConfigContent(source);
@@ -555,6 +567,14 @@ export function buildOpenCodeConfigContent(
     // 2.x 的权限是 ordered rules（permissions 数组）；schema 细节还在演进，
     // 这里不主动写权限，让 OpenCode 走默认策略，Hpp 在事件层自动批准。
     delete nextConfig.permission;
+    if (threshold && Number.isFinite(threshold.percent)) {
+      const percent = Math.min(100, Math.max(10, Math.round(threshold.percent)));
+      const compaction = { ...asRecord(parsed.compaction) };
+      // buffer 是预留的比例。0 token 表示不提前触发，保留后端超窗恢复。
+      compaction.buffer = percent === 100 ? 0 : `${100 - percent}%`;
+      if (threshold.mode === "background") compaction.background = percent < 100;
+      nextConfig.compaction = compaction;
+    }
   }
   return JSON.stringify(nextConfig);
 }
@@ -843,6 +863,13 @@ export class OpenCodeAgent {
   }
   private compactionConfig = normalizeAgentCompactionConfig(undefined);
   private activeCompactionSignature = "";
+  private thresholdPercent?: number;
+  private pendingThresholdReload?: AbortController;
+  private compactionMode?: "background" | "inline";
+
+  get nativeCompactionMode() {
+    return this.compactionMode;
+  }
   private openCodeConfigSource: string | undefined;
   private runtimeConfigPath: string | null = null;
   private actionKeys = new Set<string>();
@@ -887,10 +914,11 @@ export class OpenCodeAgent {
       }
       return;
     }
-    if (this.process && !this.isIdle()) {
+    if (this.process && !this.isRuntimeIdle()) {
       throw new Error("OpenCode 会话正在运行，无法立即重载上下文压缩设置");
     }
     const sessionToResume = existingSessionId || this.sessionId || undefined;
+    const reloadingSession = !!sessionToResume && sessionToResume === this.sessionId && this.projectPath === projectPath;
 
     this.projectPath = projectPath;
     this.stopSSEListener();
@@ -913,6 +941,9 @@ export class OpenCodeAgent {
     this.protocol = getOpenCodeProtocol(
       resolveOpenCodeProtocolId(cliVersion, process.env.HPP_OPENCODE_PROTOCOL),
     );
+    this.compactionMode = this.protocol.id === "v2"
+      ? getOpenCodeCompactionMode(cliVersion, this.openCodeConfigSource)
+      : undefined;
     console.log(
       `[opencode] protocol=${this.protocol.id}${cliVersion ? ` (cli ${cliVersion})` : " (cli version unknown)"}`,
     );
@@ -968,6 +999,10 @@ export class OpenCodeAgent {
       if (valid) {
         this.sessionId = sessionToResume;
         console.log("[opencode] Resumed session:", sessionToResume);
+      } else if (reloadingSession) {
+        // 修改阈值时热重载失败可能回退到重启。原会话无法恢复时禁止静默另开会话。
+        this.sessionId = sessionToResume;
+        throw new Error("OpenCode 重载后无法恢复原会话，请重试");
       } else {
         console.log("[opencode] Session", sessionToResume, "not found on server, will create new");
       }
@@ -1007,6 +1042,9 @@ export class OpenCodeAgent {
         const result = asRecord(await this.httpGet(this.protocol.healthPaths(), 2000));
         // V1: { healthy: true }；V2: /api/info 返回 { version, pid, urls }。
         if (result.healthy || typeof result.version === "string") {
+          if (this.protocol.id === "v2" && typeof result.version === "string") {
+            this.compactionMode = getOpenCodeCompactionMode(result.version, this.openCodeConfigSource);
+          }
           this.emitEvent({ type: "agent_ready", agentId: "opencode", mock: false });
           return;
         }
@@ -1105,6 +1143,29 @@ export class OpenCodeAgent {
 
   /** Send a message to the opencode session */
   async sendMessage(message: string, images?: AgentImagePayload, options?: AgentSendOptions): Promise<void> {
+    // 必须在占用回合和打开 SSE 之前重载。只对变更过的有效阈值执行一次。
+    if (this.pendingThresholdReload) throw new Error("SESSION_BUSY");
+    const percent = options?.contextCompactionThreshold;
+    if (this.compactionMode && typeof percent === "number" && Number.isFinite(percent)) {
+      const next = Math.min(100, Math.max(10, Math.round(percent)));
+      if (this.thresholdPercent !== next) {
+        if (!this.isIdle()) throw new Error("SESSION_BUSY");
+        const previous = this.thresholdPercent;
+        const reload = new AbortController();
+        this.pendingThresholdReload = reload;
+        this.thresholdPercent = next;
+        try {
+          await this.restartRuntimeForCompaction();
+          if (reload.signal.aborted) return;
+        } catch (error) {
+          this.thresholdPercent = previous;
+          if (reload.signal.aborted) return;
+          throw error;
+        } finally {
+          this.pendingThresholdReload = undefined;
+        }
+      }
+    }
     const turnRevision = ++this.turnRevision;
     this.clearActiveTurn();
     this.turnActive = true;
@@ -1300,6 +1361,10 @@ export class OpenCodeAgent {
   }
 
   isIdle(): boolean {
+    return !this.pendingThresholdReload && this.isRuntimeIdle();
+  }
+
+  private isRuntimeIdle(): boolean {
     return (
       !this.turnActive &&
       !this.eventSource &&
@@ -2489,6 +2554,12 @@ export class OpenCodeAgent {
 
   /** Abort the current response */
   async abort() {
+    // 重载期间还没有发出 prompt，不能让一次迟到的重载成功把已取消的消息发送出去。
+    if (this.pendingThresholdReload) {
+      this.pendingThresholdReload.abort();
+      this.emitEvent({ type: "aborted" });
+      return;
+    }
     const turnRevision = this.turnRevision;
     let errorMessage = "";
     if (this.sessionId) {
@@ -2893,6 +2964,7 @@ export class OpenCodeAgent {
 
   /** Dispose and clean up */
   async dispose() {
+    this.pendingThresholdReload?.abort();
     this.cancelIdleTimer();
     this.stopSSEListener();
     this.eventBuffer.flush();
@@ -2930,20 +3002,27 @@ export class OpenCodeAgent {
     const pinnedCurrentModel = config.thinkingLevel !== "inherit"
       ? { provider: this.currentProviderId, id: this.currentModelId }
       : null;
-    return JSON.stringify({ config, pinnedCurrentModel });
+    return JSON.stringify({ config, pinnedCurrentModel, threshold: this.thresholdPercent });
   }
 
   private async restartRuntimeForCompaction(): Promise<void> {
     if (!this.process || !this.projectPath) return;
-    if (!this.isIdle()) throw new Error("OpenCode 会话正在运行，无法立即重载上下文压缩设置");
+    if (!this.isRuntimeIdle()) throw new Error("OpenCode 会话正在运行，无法立即重载上下文压缩设置");
     // 2.x 的 POST /api/location/reload 会原地重建配置，改压缩模型/思考等级
     // 不必杀掉 serve 再冷启动；只有 1.x（无该端点）或热重载失败时才重启。
     if (await this.reloadRuntimeConfig()) return;
+    if (this.pendingThresholdReload?.signal.aborted) throw new Error("已取消本次发送");
     const sessionId = this.sessionId || undefined;
-    await this.init(this.projectPath, sessionId, {
-      hostSystemPrompt: this.hostSystemPrompt,
-      compaction: this.compactionConfig,
-    });
+    try {
+      await this.init(this.projectPath, sessionId, {
+        hostSystemPrompt: this.hostSystemPrompt,
+        compaction: this.compactionConfig,
+      });
+    } catch (error) {
+      // 冷启动失败也可能发生在 verifySession 之前，此时 killProcess 已清空 ID。
+      if (sessionId && !this.sessionId) this.sessionId = sessionId;
+      throw error;
+    }
     await this.getModels();
   }
 
@@ -2981,6 +3060,9 @@ export class OpenCodeAgent {
         ? { provider: this.currentProviderId, id: this.currentModelId }
         : null,
       this.protocol.id,
+      this.compactionMode && this.thresholdPercent !== undefined
+        ? { mode: this.compactionMode, percent: this.thresholdPercent }
+        : undefined,
     );
     await writeFile(this.runtimeConfigPath, `${content}\n`, "utf8");
   }

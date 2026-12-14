@@ -17,11 +17,14 @@ describe("project open menu", () => {
     expect(source).not.toContain("editorBridgeListTargets()");
   });
 
-  it("is mounted at the far right of the chat header, not the explorer header", () => {
+  it("is mounted on each project card, not the chat header or explorer header", () => {
+    const projectCard = readSource("src/components/sidebar/ProjectCard.tsx");
     const chatPanel = readSource("src/components/layout/ChatPanel.tsx");
     const fileExplorer = readSource("src/components/sidebar/FileExplorer.tsx");
 
-    expect(chatPanel).toContain("<ProjectOpenMenu projectPath={activeWorkspacePath} />");
+    expect(projectCard).toContain("<ProjectOpenMenu");
+    expect(projectCard).toContain("projectPath={project.path}");
+    expect(chatPanel).not.toContain("ProjectOpenMenu");
     expect(fileExplorer).not.toContain("openEditorMenu");
     expect(fileExplorer).not.toContain("EditorAppIcon");
   });

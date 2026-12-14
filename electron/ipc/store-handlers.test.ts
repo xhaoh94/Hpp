@@ -54,6 +54,22 @@ describe("store handlers", () => {
     await expect(load({}, "editor")).resolves.toEqual({ mode: true, tabs: [], activeKey: null });
   });
 
+  it("设置页保存旧快照时保留其他会话刚改过的阈值", async () => {
+    const save = electronState.handlers.get("store:save")!;
+    const load = electronState.handlers.get("store:load")!;
+    const stale = { general: { theme: "light", contextCompactionThresholds: { "sample:model": 70 } } };
+    await save({}, "settings", stale);
+    const thresholds = { "sample:model": 100, "other:model": 45 };
+    await writeFile(join(tempRoot, "hpp-data", "settings.json"), JSON.stringify({
+      general: { ...stale.general, contextCompactionThresholds: thresholds },
+    }));
+    stale.general.theme = "dark";
+    await expect(save({}, "settings", stale)).resolves.toEqual({ success: true });
+    await expect(load({}, "settings")).resolves.toEqual({
+      general: { theme: "dark", contextCompactionThresholds: thresholds },
+    });
+  });
+
   it("rejects path traversal keys", async () => {
     const save = electronState.handlers.get("store:save")!;
     const load = electronState.handlers.get("store:load")!;

@@ -1086,20 +1086,32 @@ describe("CodebuddyAgent 上下文压缩中断恢复", () => {
 });
 
 describe("resolveCodebuddyAutocompactPercent", () => {
+  it("启用原生后台压缩，宿主环境指定了独立阈值时交回 Hpp 判定", () => {
+    const agent = new CodebuddyAgent();
+    try {
+      vi.stubEnv("CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE", undefined);
+      expect(agent.nativeCompactionMode).toBe("background");
+      vi.stubEnv("CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE", "75");
+      expect(agent.nativeCompactionMode).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("把 Hpp 的会话阈值原样下发给 CLI", () => {
     expect(resolveCodebuddyAutocompactPercent(40)).toBe("40");
     expect(resolveCodebuddyAutocompactPercent(60)).toBe("60");
   });
 
-  it("未设置或禁用自动压缩时用保守默认值", () => {
+  it("未设置时保留 CLI 适配器默认值，显式 100% 不提前压缩", () => {
     expect(resolveCodebuddyAutocompactPercent(undefined)).toBe("85");
     expect(resolveCodebuddyAutocompactPercent(null)).toBe("85");
-    expect(resolveCodebuddyAutocompactPercent(100)).toBe("85");
+    expect(resolveCodebuddyAutocompactPercent(100)).toBe("100");
   });
 
   it("限制在 CLI 可接受的范围内", () => {
     expect(resolveCodebuddyAutocompactPercent(5)).toBe("10");
-    expect(resolveCodebuddyAutocompactPercent(99)).toBe("95");
+    expect(resolveCodebuddyAutocompactPercent(99)).toBe("99");
     expect(resolveCodebuddyAutocompactPercent(Number.NaN)).toBe("85");
   });
 });

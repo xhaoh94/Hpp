@@ -5,6 +5,13 @@ import {
 import { buildSessionMessagePayload } from "@/lib/session-message-payload";
 import { discardSessionsCompletely } from "@/lib/session-discard";
 import { hasNoSessionMessages } from "@/lib/session-lifecycle";
+import { getSessionContextUsage } from "@/hooks/useDataPersistence";
+import { toRemoteContextUsage } from "@/lib/remote-context-usage";
+import {
+  resolveSessionThreshold,
+  saveContextCompactionThreshold,
+  useCompactionThresholdStore,
+} from "@/lib/context-compaction-threshold";
 import type { ProjectSession } from "@/stores/project-store";
 import { useChatStore } from "@/stores/chat-store";
 import type { PendingUIResponse } from "@/components/layout/agentEventTypes";
@@ -18,6 +25,11 @@ import { MAX_REMOTE_SESSION_REFERENCES } from "@shared/remote-constants";
 import { isAgentActionInvocation } from "@shared/agent-actions";
 import { normalizeAgentPermissionMode } from "@shared/agent-permissions";
 import { normalizeOutputDetailLevel } from "@shared/output-detail";
+import {
+  CONTEXT_COMPACTION_THRESHOLDS_KEY,
+  normalizeContextCompactionThresholdMap,
+  resolveCompactionMode,
+} from "@shared/context-compaction-threshold";
 import { createComposerDocument, getComposerFullText, MAX_COMPOSER_PASTE_CHARS, type ComposerDocument, type ComposerNode } from "@shared/composer-document";
 import type { SessionReference } from "@/stores/project-store";
 
@@ -120,7 +132,25 @@ async function getProviderNames(agentId: string): Promise<Record<string, string>
 async function getSessionConfig(sessionId: string, includeModels = false): Promise<RemoteSessionConfig> {
   const state = await SessionCommandCoordinator.getSessionCommandConfig(sessionId, includeModels);
   const settings = await window.electronAPI.loadData("settings").catch(() => null) as
-    { general?: { planModeEnabled?: unknown; permissionMode?: unknown; outputDetailLevel?: unknown } } | null;
+    {
+      general?: {
+        planModeEnabled?: unknown;
+        permissionMode?: unknown;
+        outputDetailLevel?: unknown;
+        contextCompactionThresholds?: unknown;
+      };
+    } | null;
+  const chat = useChatStore.getState();
+  const thresholdMap = normalizeContextCompactionThresholdMap(
+    settings?.general?.[CONTEXT_COMPACTION_THRESHOLDS_KEY],
+  );
+  const contextUsage = toRemoteContextUsage(
+    chat.contextUsageBySession[sessionId] ?? getSessionContextUsage(sessionId),
+    state.model,
+  );
+  const agentId = getSessionAgentId(sessionId);
+  const { policies } = useCompactionThresholdStore.getState();
+  const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow;
   return {
     model: state.model,
     thinkingLevel: state.thinkingLevel,
@@ -128,8 +158,13 @@ async function getSessionConfig(sessionId: string, includeModels = false): Promi
     permissionMode: normalizeAgentPermissionMode(settings?.general?.permissionMode),
     // 输出详细等级随会话配置下发，让移动端与桌面端保持同一套渲染口径。
     outputDetailLevel: normalizeOutputDetailLevel(settings?.general?.outputDetailLevel),
+    // 精确上下文读数与压缩阈值也随配置下发；读数缺失时显式给 null，
+    // 移动端才能区分「暂无读数」和「旧版宿主不支持」。
+    contextUsage,
+    contextCompactionThreshold: resolveSessionThreshold({ thresholds: thresholdMap, policies }, sessionId, state.model, contextWindow),
+    contextCompactionMode: resolveCompactionMode(policies[sessionId], contextWindow),
     availableModels: state.availableModels,
-    providerNames: await getProviderNames(getSessionAgentId(sessionId)),
+    providerNames: await getProviderNames(agentId),
   };
 }
 
@@ -386,6 +421,29 @@ async function setRemotePermissionMode(payload: Record<string, unknown>) {
   return result;
 }
 
+async function compactRemoteSession(payload: Record<string, unknown>) {
+  const sessionId = getString(payload.sessionId);
+  getSessionCommandTarget(sessionId);
+  if (SessionCommandCoordinator.getSessionCommandStatus(sessionId) === "running") {
+    throw new Error("当前回合仍在运行，请等待完成后再压缩。");
+  }
+  // 移动端不一定已经激活过这个会话；压缩前先把运行时唤醒。
+  await SessionCommandCoordinator.initializeSession(sessionId, { activate: false });
+  const result = await window.electronAPI.agentCompactSession(sessionId);
+  if (!result?.success) throw new Error(result?.error || "压缩上下文失败");
+  return { success: true };
+}
+
+async function setRemoteCompactionThreshold(payload: Record<string, unknown>) {
+  const sessionId = getString(payload.sessionId);
+  const percent = Number(payload.percent);
+  getSessionCommandTarget(sessionId);
+  const { model } = await SessionCommandCoordinator.getSessionCommandConfig(sessionId);
+  if (!model) throw new Error("当前会话还没有选择模型，无法设置压缩阈值。");
+  await saveContextCompactionThreshold(model, percent, { sessionId });
+  return publishSessionConfig(sessionId, true);
+}
+
 async function respondToRemoteInteraction(payload: Record<string, unknown>, context: RemoteCommandContext) {
   const sessionId = getString(payload.sessionId);
   return SessionCommandCoordinator.respondToInteraction({
@@ -434,6 +492,8 @@ export async function executeRemoteSessionCommand(
         config: await publishSessionConfig(sessionId, true),
       };
     }
+    case "session.compact": return compactRemoteSession(payload);
+    case "session.setCompactionThreshold": return setRemoteCompactionThreshold(payload);
     case "session.queue.guide":
       return SessionCommandCoordinator.guideQueuedMessage(getString(payload.sessionId), getString(payload.queueItemId));
     case "session.queue.edit":

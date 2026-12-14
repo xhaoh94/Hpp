@@ -39,6 +39,7 @@ import {
   Image as ImageIcon,
   Link2,
   Lightbulb,
+  ListCollapse,
   LoaderCircle,
   Menu,
   MessageCircle,
@@ -217,6 +218,13 @@ function SessionRunningIndicator() {
   return <BrailleSpinner />;
 }
 import { MAX_REMOTE_IMAGES, MAX_REMOTE_SESSION_REFERENCES } from "@shared/remote-protocol";
+import {
+  CONTEXT_THRESHOLD_MAX,
+  CONTEXT_THRESHOLD_MIN,
+  DEFAULT_CONTEXT_COMPACTION_THRESHOLD,
+  describeCompactionMode,
+  normalizeContextCompactionThreshold,
+} from "@shared/context-compaction-threshold";
 import { formatModelSwitchToastText } from "@shared/model-switch";
 import { buildSessionHandoff } from "@shared/session-handoff";
 import {
@@ -2859,6 +2867,9 @@ export default function App() {
   const [composerAddMenuOpen, setComposerAddMenuOpen] = useState(false);
   const [referenceSheetOpen, setReferenceSheetOpen] = useState(false);
   const [composerSheet, setComposerSheet] = useState<"usage" | "handoff" | null>(null);
+  const [compactBusy, setCompactBusy] = useState(false);
+  const [thresholdDraft, setThresholdDraft] = useState(DEFAULT_CONTEXT_COMPACTION_THRESHOLD);
+  const pendingThresholdCommitRef = useRef<number | null>(null);
   const [actionSheetOpen, setActionSheetOpen] = useState(false);
   const [actionCatalog, setActionCatalog] = useState<RemoteAgentAction[]>([]);
   const [actionLoading, setActionLoading] = useState(false);
@@ -3476,6 +3487,9 @@ export default function App() {
           return model.id === next.id && model.provider === next.provider;
         })
       );
+      // 只改上下文读数/阈值时也必须更新；否则压缩后读数清空会被当成重复包丢掉。
+      const sameContextUsage = previous?.contextUsage === config.contextUsage
+        || JSON.stringify(previous?.contextUsage) === JSON.stringify(config.contextUsage);
       if (
         previous &&
         sameModel &&
@@ -3485,6 +3499,9 @@ export default function App() {
         // 桌面端改「输出内容详细等级」时只会推这一项变化；
         // 漏掉它这里就会直接把新配置当重复包丢弃。
         previous.outputDetailLevel === config.outputDetailLevel &&
+        sameContextUsage &&
+        previous.contextCompactionThreshold === config.contextCompactionThreshold &&
+        previous.contextCompactionMode === config.contextCompactionMode &&
         sameAvailableModels
       ) return current;
       const next = { ...current, [sessionId]: config };
@@ -4126,21 +4143,31 @@ export default function App() {
     () => selectedSessionId ? messages[selectedSessionId] || [] : [],
     [messages, selectedSessionId],
   );
-  // 上下文按「最后一次请求的输入 token / 模型窗口」估算，和桌面端口径一致。
+  // 上下文优先用桌面端下发的精确读数；旧版宿主没有 contextUsage 字段时才回退到
+  // 「最后一轮输入 / 模型窗口」的估算。contextUsage === null 表示宿主支持该字段但
+  // 当前暂无读数（例如刚压缩完），此时不能再用旧消息的用量顶上。
   const composerUsage = useMemo(() => {
     let input = 0;
     let output = 0;
     let cached = 0;
-    let lastInput = 0;
+    let legacyLastInput = 0;
     for (const message of selectedMessages) {
       const usage = message.tokenUsage;
       if (!usage) continue;
       input += usage.input || 0;
       output += usage.output || 0;
       cached += usage.cacheInput || 0;
-      if (usage.input) lastInput = usage.input;
+      if (usage.input) legacyLastInput = usage.input;
     }
-    const contextWindow = selectedConfig?.model?.contextWindow || 0;
+    const remoteUsage = selectedConfig?.contextUsage;
+    const contextWindow = remoteUsage?.contextWindow || selectedConfig?.model?.contextWindow || 0;
+    const lastInput = remoteUsage === undefined ? legacyLastInput : (remoteUsage?.usedTokens || 0);
+    const contextRate = remoteUsage === undefined
+      ? (contextWindow > 0 && legacyLastInput > 0 ? Math.min(1, legacyLastInput / contextWindow) : undefined)
+      : remoteUsage?.usageRatio
+        ?? (remoteUsage && contextWindow > 0 && remoteUsage.usedTokens !== undefined
+          ? Math.min(1, remoteUsage.usedTokens / contextWindow)
+          : undefined);
     return {
       input,
       output,
@@ -4149,9 +4176,23 @@ export default function App() {
       contextWindow,
       total: input + output,
       cacheRate: input > 0 ? Math.min(1, cached / input) : undefined,
-      contextRate: contextWindow > 0 && lastInput > 0 ? Math.min(1, lastInput / contextWindow) : undefined,
+      contextRate,
     };
-  }, [selectedMessages, selectedConfig?.model?.contextWindow]);
+  }, [selectedMessages, selectedConfig?.contextUsage, selectedConfig?.model?.contextWindow]);
+  const compactionThreshold = normalizeContextCompactionThreshold(selectedConfig?.contextCompactionThreshold);
+  const compactionThresholdSupported = typeof selectedConfig?.contextCompactionThreshold === "number";
+  const compacting = useMemo(() => {
+    for (let index = selectedMessages.length - 1; index >= 0; index -= 1) {
+      const message = selectedMessages[index];
+      if (message.role === "system" && message.systemType === "context_compaction") {
+        return message.compactionState === "running";
+      }
+    }
+    return false;
+  }, [selectedMessages]);
+  useEffect(() => {
+    setThresholdDraft(compactionThreshold);
+  }, [selectedSessionId, selectedConfig?.model?.provider, selectedConfig?.model?.id, compactionThreshold]);
   // 手机端只加载最近一页消息，摘要基于当前已加载的内容。
   const handoffText = useMemo(() => {
     const firstSpeech = selectedMessages.find((message) => message.role === "user" && message.content.trim());
@@ -4554,13 +4595,17 @@ export default function App() {
     requestAnimationFrame(() => inlineComposerRef.current?.focus());
   }, [replaceComposer]);
 
-  const runCommand = useCallback(async <T,>(name: Parameters<RemoteClient["request"]>[0], payload: Record<string, unknown>) => {
+  const runCommand = useCallback(async <T,>(
+    name: Parameters<RemoteClient["request"]>[0],
+    payload: Record<string, unknown>,
+    timeoutMs = 30_000,
+  ) => {
     const client = clientRef.current;
     if (!client) throw new Error("Desktop is not connected.");
     setCommandBusy(true);
     setError("");
     try {
-      return await client.request<T>(name, payload);
+      return await client.request<T>(name, payload, timeoutMs);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       throw err;
@@ -4580,6 +4625,47 @@ export default function App() {
       // runCommand 已经把错误写到页面提示里。
     }
   }, [runCommand, selectedConfig?.planModeEnabled, setConfigs]);
+
+  const commitCompactionThreshold = useCallback((value: number) => {
+    if (!selectedSessionId) return;
+    const next = normalizeContextCompactionThreshold(value);
+    setThresholdDraft(next);
+    if (!compactionThresholdSupported || next === compactionThreshold) return;
+    // pointerup 和 touchend 可能接连触发，同一次拖动只提交一次。
+    if (pendingThresholdCommitRef.current === next) return;
+    pendingThresholdCommitRef.current = next;
+    void runCommand<RemoteSessionConfig>("session.setCompactionThreshold", {
+      sessionId: selectedSessionId,
+      percent: next,
+    }).then((config) => {
+      applySessionConfig(selectedSessionId, config);
+    }).catch(() => {
+      if (selectedSessionRef.current === selectedSessionId) {
+        setThresholdDraft(normalizeContextCompactionThreshold(configsRef.current[selectedSessionId]?.contextCompactionThreshold));
+      }
+    }).finally(() => {
+      if (pendingThresholdCommitRef.current === next) pendingThresholdCommitRef.current = null;
+    });
+  }, [
+    applySessionConfig,
+    compactionThreshold,
+    compactionThresholdSupported,
+    runCommand,
+    selectedSessionId,
+  ]);
+
+  const handleCompactContext = useCallback(async () => {
+    if (!selectedSessionId || compacting || compactBusy) return;
+    setCompactBusy(true);
+    try {
+      await runCommand("session.compact", { sessionId: selectedSessionId }, 200_000);
+      showFloatingToast("上下文压缩完成");
+    } catch (error) {
+      showFloatingToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCompactBusy(false);
+    }
+  }, [compactBusy, compacting, runCommand, selectedSessionId, showFloatingToast]);
 
   const selectPermissionMode = useCallback(async (mode: AgentPermissionMode) => {
     try {
@@ -5451,7 +5537,22 @@ export default function App() {
             <div className="sheet-handle" />
             <div className="sheet-title">
               <div><h2>会话用量</h2><p>{selected.session.title}</p></div>
-              <button type="button" className="icon-button" onClick={() => setComposerSheet(null)} title="关闭" aria-label="关闭"><X size={19} /></button>
+              <div className="composer-usage-actions">
+                <button
+                  type="button"
+                  className={`composer-compact-button${compacting || compactBusy ? " is-compacting" : ""}`}
+                  onClick={() => void handleCompactContext()}
+                  disabled={selected.session.status === "running" || compacting || compactBusy || commandBusy || selectedConfig?.contextCompactionMode === "unsupported"}
+                  title={selected.session.status === "running" ? "回合运行中，结束后再压缩" : "压缩上下文"}
+                  aria-label={compacting || compactBusy ? "正在压缩上下文" : "压缩上下文"}
+                >
+                  {compacting || compactBusy
+                    ? <LoaderCircle className="spin" size={14} />
+                    : <ListCollapse size={14} />}
+                  <span>{compacting || compactBusy ? "压缩中" : "压缩"}</span>
+                </button>
+                <button type="button" className="icon-button" onClick={() => setComposerSheet(null)} title="关闭" aria-label="关闭"><X size={19} /></button>
+              </div>
             </div>
             <div className="composer-info-rows">
               <div className="composer-info-row"><span>累计输入</span><strong>{formatTokenCount(composerUsage.input)}</strong></div>
@@ -5464,10 +5565,48 @@ export default function App() {
                 <span>上下文窗口</span>
                 <strong>{composerUsage.contextWindow > 0 ? formatTokenCount(composerUsage.contextWindow) : "未提供"}</strong>
               </div>
-              <div className="composer-info-row"><span>最近一轮输入</span><strong>{formatTokenCount(composerUsage.lastInput)}</strong></div>
-              <div className="composer-info-row"><span>上下文占用</span><strong>{Math.round((composerUsage.contextRate ?? 0) * 100)}%</strong></div>
+              <div className="composer-info-row">
+                <span>最近一轮输入</span>
+                <strong>{composerUsage.lastInput > 0 ? formatTokenCount(composerUsage.lastInput) : "暂无用量"}</strong>
+              </div>
+              <div className="composer-info-row">
+                <span>上下文占用</span>
+                <strong>{composerUsage.contextRate !== undefined ? `${Math.round(composerUsage.contextRate * 100)}%` : "暂无用量"}</strong>
+              </div>
             </div>
-            <p className="composer-info-note">统计基于当前已加载的消息，更早的历史需加载后才计入。</p>
+            {compactionThresholdSupported && (
+              <div className="composer-threshold">
+                <div className="composer-threshold-title">
+                  <span>自动压缩阈值</span>
+                  <strong>{thresholdDraft}%</strong>
+                </div>
+                <input
+                  type="range"
+                  min={CONTEXT_THRESHOLD_MIN}
+                  max={CONTEXT_THRESHOLD_MAX}
+                  step={1}
+                  value={thresholdDraft}
+                  disabled={commandBusy || !selectedConfig?.model?.provider || !selectedConfig?.model?.id || selectedConfig?.contextCompactionMode === "unsupported"}
+                  onChange={(event) => setThresholdDraft(Number(event.currentTarget.value))}
+                  onPointerUp={(event) => commitCompactionThreshold(Number(event.currentTarget.value))}
+                  onTouchEnd={(event) => commitCompactionThreshold(Number(event.currentTarget.value))}
+                  onKeyUp={(event) => {
+                    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) return;
+                    commitCompactionThreshold(Number(event.currentTarget.value));
+                  }}
+                  aria-label="自动压缩阈值"
+                />
+                <p className="composer-info-note">
+                  {selectedConfig?.contextCompactionMode !== "unsupported" && <>
+                    {thresholdDraft < CONTEXT_THRESHOLD_MAX && composerUsage.contextWindow > 0
+                      && `约 ${formatTokenCount(Math.round(composerUsage.contextWindow * thresholdDraft / 100))} token · `}
+                    下次发送生效<br />
+                  </>}
+                  {describeCompactionMode(selectedConfig?.contextCompactionMode, thresholdDraft)}
+                </p>
+              </div>
+            )}
+            <p className="composer-info-note">累计输入和输出只统计已加载的消息。上下文占用与阈值由桌面实时同步。</p>
           </section>
         </div>
       )}
@@ -6105,7 +6244,9 @@ export default function App() {
                         transform="rotate(-90 7 7)"
                       />
                     </svg>
-                    {Math.round((composerUsage.contextRate ?? 0) * 100)}%
+                    {composerUsage.contextRate !== undefined
+                      ? `${Math.round(composerUsage.contextRate * 100)}%`
+                      : "暂无用量"}
                   </span>
                   <span className="composer-status-divider" aria-hidden="true">·</span>
                   <span className="composer-status-item">

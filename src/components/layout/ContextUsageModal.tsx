@@ -13,13 +13,16 @@ import { useAnchoredOverlay } from "@shared/anchored-overlay";
 import {
   CONTEXT_THRESHOLD_MAX,
   CONTEXT_THRESHOLD_MIN,
-  DEFAULT_CONTEXT_COMPACTION_THRESHOLD,
+  describeCompactionMode,
   normalizeContextCompactionThreshold,
+  resolveCompactionMode,
 } from "@shared/context-compaction-threshold";
 import {
-  loadContextCompactionThreshold,
+  resolveSessionThreshold,
+  useCompactionThresholdStore,
   saveContextCompactionThreshold,
 } from "@/lib/context-compaction-threshold";
+import { showFloatingToastMessage } from "@/lib/floating-toast";
 import "./ContextUsageModal.css";
 
 // 与截图一致的分类配色：蓝、绿、黄、紫、粉、青，按明细顺序取用。
@@ -32,16 +35,6 @@ const SOURCE_NOTES: Record<SessionContextUsage["source"], string> = {
   estimated: "估算",
   unknown: "来源未知",
 };
-
-/**
- * 上次读到的阈值，按「渠道 + 模型」缓存。
- *
- * 弹窗每次打开都是重新挂载：没有这份缓存时会先显示默认值、几十毫秒后再跳到
- * 真实值（一次可见的闪动）。缓存只负责首帧，随后仍会向主进程读一次。
- */
-const thresholdCache = new Map<string, number>();
-const thresholdCacheKey = (model: { provider: string; id: string } | null | undefined) =>
-  model?.provider && model.id ? `${model.provider}:${model.id}` : "";
 
 /** 阈值标记的落点：按指针的 clientX 换算成轨道内的百分比。 */
 function percentFromTrack(track: HTMLElement | null, clientX: number): number {
@@ -62,7 +55,7 @@ type ContextUsageModalProps = {
   model?: { provider: string; id: string } | null;
   /** 当前会话 id：拖动阈值时立刻把这个值热更新到该会话，不必重开。 */
   sessionId?: string | null;
-  /** 标题栏的上下文圆环：弹窗锚定在它旁边，而不是贴在窗口左上角。 */
+  /** 标题栏的上下文圆环，弹窗锚定在它旁边。 */
   anchorRef: RefObject<HTMLElement | null>;
   onClose: () => void;
   /** 手动压缩一次上下文；所有 Agent 共用同一个命令，能力差异由后端决定。返回 false 表示未进入压缩。 */
@@ -91,14 +84,15 @@ export function ContextUsageModal({
   const trackRef = useRef<HTMLDivElement>(null);
   // 阈值的作用域是「渠道 + 模型」：优先用当前选择，用量事件里带着模型时兜底。
   const thresholdModel = model ?? usage?.model ?? null;
-  const thresholdEditable = !!thresholdModel?.provider && !!thresholdModel?.id;
-  // 首帧用缓存值，避免「先 100% 再跳 60%」的闪动。
-  const [threshold, setThreshold] = useState(() => {
-    const key = thresholdCacheKey(thresholdModel);
-    return (key ? thresholdCache.get(key) : undefined) ?? DEFAULT_CONTEXT_COMPACTION_THRESHOLD;
-  });
-  /** 用户已经动过滑块：迟到的读盘结果不能把他的手势覆盖回去。 */
-  const thresholdTouchedRef = useRef(false);
+  const thresholdContextWindow = usage?.contextWindow ?? fallbackContextWindow;
+  const committedThreshold = useCompactionThresholdStore((state) =>
+    resolveSessionThreshold(state, sessionId, thresholdModel, thresholdContextWindow),
+  );
+  const mode = useCompactionThresholdStore((state) =>
+    resolveCompactionMode(sessionId ? state.policies[sessionId] : undefined, thresholdContextWindow),
+  );
+  const thresholdEditable = !!thresholdModel?.provider && !!thresholdModel?.id && mode !== "unsupported";
+  const [threshold, setThreshold] = useState(committedThreshold);
   /** 拖动中的临时值：松手才落盘，避免拖动过程反复写 settings.json。 */
   const dragRef = useRef<{ active: boolean; value: number; start: number }>({
     active: false,
@@ -107,28 +101,16 @@ export function ContextUsageModal({
   });
 
   useEffect(() => {
-    let alive = true;
-    thresholdTouchedRef.current = false;
-    // 阈值按渠道 + 模型分别保存：切换模型后要重新读，不能沿用上一个模型的值。
-    const key = thresholdCacheKey(thresholdModel);
-    // 有缓存就先用缓存顶上，避免切换模型时短暂显示上一个模型的阈值。
-    setThreshold((key ? thresholdCache.get(key) : undefined) ?? DEFAULT_CONTEXT_COMPACTION_THRESHOLD);
-    void loadContextCompactionThreshold(thresholdModel).then((loaded) => {
-      if (!alive || thresholdTouchedRef.current) return;
-      setThreshold(loaded);
-      if (key) thresholdCache.set(key, loaded);
-    });
-    return () => { alive = false; };
-  }, [thresholdModel?.provider, thresholdModel?.id]);
+    if (!dragRef.current.active) setThreshold(committedThreshold);
+  }, [sessionId, thresholdModel?.provider, thresholdModel?.id, committedThreshold]);
 
   const applyThreshold = (next: number) => {
     const normalized = normalizeContextCompactionThreshold(next);
-    thresholdTouchedRef.current = true;
     setThreshold(normalized);
-    const key = thresholdCacheKey(thresholdModel);
-    if (key) thresholdCache.set(key, normalized);
-    // 只写入触发点：主进程拿它判定，拖动本身不构成「到达阈值」，也不会压缩。
-    void saveContextCompactionThreshold(thresholdModel, normalized, { sessionId });
+    void saveContextCompactionThreshold(thresholdModel, normalized, { sessionId }).catch((error) => {
+      setThreshold((current) => current === normalized ? committedThreshold : current);
+      showFloatingToastMessage(error instanceof Error ? error.message : "保存压缩阈值失败");
+    });
   };
 
   // 整条进度条都是拖拽区：点哪阈值就跳到哪，按住可以直接拖走。
@@ -136,7 +118,6 @@ export function ContextUsageModal({
   const handleThresholdPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!thresholdEditable) return;
     const percent = percentFromTrack(trackRef.current, event.clientX);
-    thresholdTouchedRef.current = true;
     dragRef.current = { active: true, value: percent, start: threshold };
     setDraggingThreshold(true);
     setThreshold(percent);
@@ -196,10 +177,10 @@ export function ContextUsageModal({
   }, [compacting]);
 
   const isCompacting = compacting || compactRequested;
-  const compactDisabled = isCompacting || !!compactDisabledReason || !onCompact;
+  const compactDisabled = isCompacting || mode === "unsupported" || !!compactDisabledReason || !onCompact;
   const compactTitle = isCompacting
     ? "正在压缩上下文"
-    : compactDisabledReason || "手动压缩上下文";
+    : mode === "unsupported" ? "当前后端不支持压缩" : compactDisabledReason || "手动压缩上下文";
 
   const handleCompact = () => {
     if (compactDisabled) return;
@@ -244,11 +225,11 @@ export function ContextUsageModal({
   }));
   const breakdownTotal = segments.reduce((sum, segment) => sum + segment.tokens, 0);
 
-  // 阈值由主进程统一判定，绝大多数 Agent 只在回合结束时触发；CodeBuddy
-  // 会额外把同一阈值下发给 CLI，让长任务在运行中也能按这个水位提前压缩。
-  // 提示统一成一行「触发点 + 换算后的 token」：其它信息交给滑块位置和 tooltip。
+  // 原生后端可能另有输出预留，界面按当前窗口显示近似值。
   const thresholdTokens = contextWindow ? Math.round(contextWindow * threshold / 100) : undefined;
-  const thresholdHint = thresholdTokens
+  const thresholdHint = threshold === CONTEXT_THRESHOLD_MAX || mode === "unsupported"
+    ? undefined
+    : thresholdTokens
     ? `压缩触发点 · 约 ${formatContextTokenAmount(thresholdTokens)}`
     : "压缩触发点";
 
@@ -304,7 +285,7 @@ export function ContextUsageModal({
             aria-disabled={!thresholdEditable}
             title={thresholdEditable
               ? "拖动调整自动压缩阈值"
-              : "选择模型后可调整"}
+              : mode === "unsupported" ? "当前后端不支持压缩" : "选择模型后可调整"}
             onPointerDown={handleThresholdPointerDown}
             onPointerMove={handleThresholdPointerMove}
             onPointerUp={handleThresholdPointerUp}
@@ -334,7 +315,10 @@ export function ContextUsageModal({
           <strong className="context-threshold-value">{threshold}%</strong>
         </div>
 
-        <p className="context-threshold-hint">{thresholdHint}</p>
+        <p className="context-threshold-hint" aria-live="polite">
+          {thresholdEditable && <>{thresholdHint ? `${thresholdHint} · ` : ""}下次发送生效<br /></>}
+          {describeCompactionMode(mode, threshold)}
+        </p>
 
         {segments.length > 0 ? (
           <ul className="context-usage-list">

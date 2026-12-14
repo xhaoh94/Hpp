@@ -72,6 +72,8 @@ const CONFIG_VERSION = 1 as const;
 const AUTH_TIMEOUT_MS = 10000;
 const COMMAND_TIMEOUT_MS = 30_000;
 const SESSION_CREATE_TIMEOUT_MS = 60_000;
+// 手动压缩要等后端跑完摘要，桌面侧也给了 3 分钟；远程不能先超时。
+const SESSION_COMPACT_TIMEOUT_MS = 200_000;
 const PAIRING_TTL_MS = 5 * 60_000;
 const PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
 const PAIR_RATE_LIMIT_MAX = 5;
@@ -694,9 +696,11 @@ class RemoteAccessServer {
     return this.sendRendererCommand(
       name,
       payload,
-      name === "session.create" || name === "session.fork" || name === "session.reload"
-        ? SESSION_CREATE_TIMEOUT_MS
-        : COMMAND_TIMEOUT_MS,
+      name === "session.compact"
+        ? SESSION_COMPACT_TIMEOUT_MS
+        : name === "session.create" || name === "session.fork" || name === "session.reload"
+          ? SESSION_CREATE_TIMEOUT_MS
+          : COMMAND_TIMEOUT_MS,
       socket.deviceId,
     );
   }

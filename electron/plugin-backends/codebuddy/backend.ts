@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { AgentImagePayload } from "../../../src/types/ipc";
+import { CODEBUDDY_DEFAULT_CONTEXT_COMPACTION_PERCENT } from "../../../shared/context-compaction-threshold";
 import type { AgentActionCatalogEntry, AgentActionListOptions } from "../../../shared/agent-actions";
 import type { AgentForkResult, AgentForkTarget } from "../../agents/agent-backend";
 import type { AgentProcessStep } from "../../../src/stores/chat-store";
@@ -90,7 +91,7 @@ const COMPACT_TIMEOUT_MS = 175_000;
  * 中止当前 run。默认提前到 85% 让它走非阻塞的后台压缩，减少长任务被
  * 硬中断的概率。用户显式设置同名环境变量时不覆盖。
  */
-const DEFAULT_AUTOCOMPACT_PCT = "85";
+const DEFAULT_AUTOCOMPACT_PCT = String(CODEBUDDY_DEFAULT_CONTEXT_COMPACTION_PERCENT);
 /**
  * 插话看门狗：只有「本回合的 result 已经到达、CLI 却迟迟不接手插话」时才计时。
  * 原回合还在跑（长工具循环）时插话只是排队，绝不能按固定时间杀进程——
@@ -113,10 +114,10 @@ const STEER_RESPONSE_TIMEOUT_MS = 15_000;
  * 就能按同一水位做非阻塞压缩。
  */
 export function resolveCodebuddyAutocompactPercent(configured?: number | null): string {
-  if (typeof configured !== "number" || !Number.isFinite(configured) || configured >= 100) {
+  if (typeof configured !== "number" || !Number.isFinite(configured)) {
     return DEFAULT_AUTOCOMPACT_PCT;
   }
-  return String(Math.round(Math.min(95, Math.max(10, configured))));
+  return String(Math.round(Math.min(100, Math.max(10, configured))));
 }
 /**
  * 这些变量代表「当前渠道的认证信息」。登录型渠道不能继承父进程里的同名变量，
@@ -256,6 +257,11 @@ const normalizeImagePayload = (images: unknown): Array<{ data: string; mimeType:
 );
 
 export class CodebuddyAgent {
+  get nativeCompactionMode() {
+    // 继承自宿主的显式覆盖优先，此时 Hpp 滑块仍由回合结束判定兜底。
+    return process.env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE ? undefined : "background" as const;
+  }
+
   private proc: ChildProcess | null = null;
   private projectPath = "";
   private _sessionFilePath: string | null = null;

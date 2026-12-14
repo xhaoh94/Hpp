@@ -841,6 +841,8 @@ export function saveSessionContextUsage(sessionId: string, usage?: SessionContex
     const next = { ..._sessionContextUsageCache };
     delete next[sessionId];
     _sessionContextUsageCache = next;
+    // 未在桌面激活的会话可能只有持久化读数，清空时不会触发 store 订阅。
+    if (!useChatStore.getState().contextUsageBySession[sessionId]) notifySessionConfigUpdated(sessionId);
   } else {
     _sessionContextUsageCache = { ..._sessionContextUsageCache, [sessionId]: usage };
   }

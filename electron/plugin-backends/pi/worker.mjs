@@ -23,6 +23,7 @@ import {
   resolveHppContextWindow,
   resolveModelMaxOutput,
 } from "./model-context-window.mjs";
+import { createPiCompactionSettings } from "./compaction-threshold.mjs";
 
 // stdout 是协议通道（一行一个 JSON）。第三方 Pi 扩展或依赖的 console.log 会
 // 和协议行混在一起，宿主只能当「非协议输出」丢掉，排查非常困难。
@@ -204,6 +205,7 @@ let resourceLoader = null;
 let uiBridge = null;
 let activeSettingsManager = null;
 let activeCompactionConfig = normalizeAgentCompactionConfig(undefined);
+let nativeCompaction = null;
 let activeSubagentConfig = normalizeHppSubagentConfig(undefined);
 let activeBuiltinExtensionConfig = normalizeBuiltinExtensionConfig(undefined);
 let compactionFailureStreak = 0;
@@ -1012,6 +1014,7 @@ const disposeSession = async () => {
   resourceLoader = null;
   activeSettingsManager = null;
   activeCompactionConfig = normalizeAgentCompactionConfig(undefined);
+  nativeCompaction = null;
   activeSubagentConfig = normalizeHppSubagentConfig(undefined);
   compactionFailureStreak = 0;
   compactionSuspended = false;
@@ -1984,7 +1987,9 @@ const init = async ({ id, projectPath: cwd, sessionFilePath, hostSystemPrompt, c
     createdModelRegistry = requireSDKFactory("ModelRegistry").create(authStorage, join(agentDir, "models.json"));
   }
   const settingsManager = requireSDKFactory("SettingsManager").create(cwd, agentDir);
-  const effectiveSettingsManager = resolveShellSettings(settingsManager);
+  const shellSettings = resolveShellSettings(settingsManager);
+  nativeCompaction = createPiCompactionSettings(shellSettings, sdk.SettingsManager);
+  const effectiveSettingsManager = nativeCompaction?.settingsManager ?? shellSettings;
   mark("resolveShellSettings");
   activeSettingsManager = effectiveSettingsManager;
   shellEnvironment = getShellEnvironment(effectiveSettingsManager);
@@ -2148,7 +2153,12 @@ const init = async ({ id, projectPath: cwd, sessionFilePath, hostSystemPrompt, c
   unsubscribe = session.subscribe(handleSessionEvent);
   send({ type: "history_snapshot", messages: buildHistorySnapshot(session.sessionManager) });
   mark("history_snapshot");
-  send({ type: "ready", id, sessionFilePath: session.sessionFile });
+  send({
+    type: "ready",
+    id,
+    sessionFilePath: session.sessionFile,
+    nativeAutoCompactionSupported: !!nativeCompaction,
+  });
   mark("ready");
 };
 
@@ -2828,6 +2838,7 @@ const handleCommand = async (command) => {
         }
         activePromptId = command.id;
         completedPromptIds.delete(command.id);
+        nativeCompaction?.setThreshold(session.model, command.contextCompactionThreshold);
         // 用户新的输入把自动唤醒的暂停与连续计数清零，并取消尚未触发的合并唤醒。
         autoWakePaused = false;
         autoWakeTurnCount = 0;
@@ -2976,6 +2987,7 @@ const handleCommand = async (command) => {
           throw new Error(`No API key found for model: ${command.provider}/${command.modelId}`);
         }
         await session.setModel(registeredModel);
+        nativeCompaction?.onModelChanged(session.model);
         // 切换到新模型意味着之前的压缩失败状态不应继续污染后续会话。
         compactionFailureStreak = 0;
         compactionSuspended = false;

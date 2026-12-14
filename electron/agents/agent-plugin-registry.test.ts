@@ -1020,7 +1020,8 @@ export function createAgentBackend(context) {
   let idle = true;
   return {
     setWindow() {},
-    async init() {},
+    async init() { this.initialized = true; },
+    get prefersNativeAutoCompaction() { return this.initialized === true; },
     isIdle() { return idle; },
     async sendMessage() {},
     async compact() {
@@ -1047,7 +1048,10 @@ export function createAgentBackend(context) {
     const backend = await registry.createBackend("manual-compact-agent", "session-1", {
       window: { webContents: { send } } as never,
     });
+    expect(backend.prefersNativeAutoCompaction).toBe(false);
     await backend.init(tempRoot);
+    expect(backend.prefersNativeAutoCompaction).toBe(true);
+    expect(backend.nativeCompactionMode).toBe("inline");
 
     expect(typeof backend.compact).toBe("function");
     await backend.compact?.();
@@ -1055,6 +1059,28 @@ export function createAgentBackend(context) {
       "agent:event",
       expect.objectContaining({ type: "context_compaction", id: "manual-1", phase: "started" }),
     );
+  });
+
+  it("仅本轮确实下发原生 token 上限时跳过 Hpp 兜底", async () => {
+    const source = await createPluginSource(tempRoot, "token-limit-agent", "1.0.0", undefined, `
+export function createAgentBackend() {
+  return {
+    setWindow() {}, async init() {}, isIdle() { return true; },
+    nativeCompactionMode: "token-limit",
+    async compact() {}, async sendMessage() {}, async abort() {}, async getModels() { return []; },
+    async setModel() {}, async setThinkingLevel() {}, sendUIResponse() {}, dispose() {},
+    get sessionFilePath() { return null; },
+  };
+}
+`);
+    await registry.installFromPath(source);
+    const backend = await registry.createBackend("token-limit-agent", "session-1");
+    await backend.init(tempRoot);
+    expect(backend.nativeCompactionMode).toBe("token-limit");
+    await backend.sendMessage("known", undefined, { contextCompactionThreshold: 40, contextCompactionTokenLimit: 400_000 });
+    expect(backend.prefersNativeAutoCompaction).toBe(true);
+    await backend.sendMessage("unknown", undefined, { contextCompactionThreshold: 40 });
+    expect(backend.prefersNativeAutoCompaction).toBe(false);
   });
 
   it("does not expose manual compaction for backends without compact()", async () => {

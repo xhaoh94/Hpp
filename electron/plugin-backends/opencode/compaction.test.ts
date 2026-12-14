@@ -1,11 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { buildOpenCodeConfigContent } from "./backend";
+import { buildOpenCodeConfigContent, getOpenCodeCompactionMode } from "./backend";
 
 function parse(value: string) {
   return JSON.parse(value) as Record<string, any>;
 }
 
 describe("OpenCode context compaction config", () => {
+  it("只给支持的 OpenCode 版本写新字段，尊重原有的关闭选项", () => {
+    expect(getOpenCodeCompactionMode(undefined)).toBeUndefined();
+    expect(getOpenCodeCompactionMode("1.19.6")).toBeUndefined();
+    expect(getOpenCodeCompactionMode("opencode v2.1.0")).toBeUndefined();
+    expect(getOpenCodeCompactionMode("2.3.0")).toBe("inline");
+    expect(getOpenCodeCompactionMode("2.3.1")).toBe("background");
+    expect(getOpenCodeCompactionMode("opencode v2.4.2")).toBe("background");
+    expect(getOpenCodeCompactionMode("2.4.2", '{"compaction":{"auto":false}}')).toBeUndefined();
+    expect(getOpenCodeCompactionMode("2.4.2", '{"compaction":{"background":false}}')).toBe("inline");
+  });
+
+  it("换算预留比例、保留其他配置，100% 不预生成摘要", () => {
+    const source = '{"compaction":{"keep":{"tokens":9000}}}';
+    const read = (percent: number, mode: "background" | "inline", protocol: "v1" | "v2" = "v2") =>
+      parse(buildOpenCodeConfigContent(source, {}, null, protocol, { percent, mode })).compaction;
+    expect(read(40, "background")).toEqual({ buffer: "60%", background: true, keep: { tokens: 9000 } });
+    expect(read(100, "background")).toEqual({ buffer: 0, background: false, keep: { tokens: 9000 } });
+    expect(read(60, "inline")).toEqual({ buffer: "40%", keep: { tokens: 9000 } });
+    expect(read(60, "inline", "v1")).toEqual({ keep: { tokens: 9000 } });
+  });
+
   // Hpp 已移除「手填 Base URL/Key」的独立压缩渠道：OpenCode 只能用会话模型，
   // 即使旧配置里还留着渠道引用也不能注入 provider。
   it("ignores a legacy compaction model reference and preserves the user config", () => {

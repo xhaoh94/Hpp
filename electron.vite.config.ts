@@ -20,6 +20,7 @@ const copyAgentWorkerPlugin = () => ({
       ["electron/plugin-backends/pi/pi-fork-utils.mjs", "pi-fork-utils.mjs"],
       ["electron/plugin-backends/pi/pi-agent-dir.mjs", "pi-agent-dir.mjs"],
       ["electron/plugin-backends/pi/model-context-window.mjs", "model-context-window.mjs"],
+      ["electron/plugin-backends/pi/compaction-threshold.mjs", "compaction-threshold.mjs"],
       ["electron/plugin-backends/pi/shell-environment.mjs", "shell-environment.mjs"],
       ["electron/plugin-backends/pi/shell-sessions.mjs", "shell-sessions.mjs"],
       ["electron/plugin-backends/pi/shell-pty-host.mjs", "shell-pty-host.mjs"],

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/stores/chat-store";
 import { useProjectStore } from "@/stores/project-store";
+import { buildSessionConfig } from "@/hooks/useRemoteBridge";
+import { SESSION_CONFIG_UPDATED_EVENT, saveSessionContextUsage } from "@/hooks/useDataPersistence";
 import { createAgentEventController } from "./agentEventController";
 import { dispatchAgentEvent } from "./agentEventDispatcher";
 import type { AgentEvent } from "@/types";
@@ -67,6 +69,7 @@ beforeEach(() => {
   agentAbort.mockReset().mockResolvedValue({ success: true });
   showNotification.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal("window", {
+    dispatchEvent: vi.fn(),
     electronAPI: {
       agentGetSessionState,
       agentAbort,
@@ -206,8 +209,28 @@ describe("agent event terminal reconciliation", () => {
     });
 
     dispatchAgentEvent({ type: "context_compaction", id: "usage-compact", phase: "started", sessionId: SESSION_ID }, harness.controller);
+    const published: unknown[] = [];
+    const stop = useChatStore.subscribe((state, previous) => {
+      if (state.contextUsageBySession !== previous.contextUsageBySession) {
+        published.push(buildSessionConfig(SESSION_ID, false, "auto").contextUsage);
+      }
+    });
     dispatchAgentEvent({ type: "context_compaction", id: "usage-compact", phase: "completed", sessionId: SESSION_ID }, harness.controller);
+    stop();
+    expect(published).toEqual([null]);
     expect(useChatStore.getState().contextUsageBySession[SESSION_ID]).toBeUndefined();
+    harness.controller.clearAllStreamWatchdogs();
+  });
+
+  it("只有持久化读数时，压缩结束也通知远程桥接清空", () => {
+    const harness = createHarness();
+    saveSessionContextUsage(SESSION_ID, { contextWindow: 200_000, usedTokens: 80_000, updatedAt: 1, source: "exact" });
+    expect(buildSessionConfig(SESSION_ID, false, "auto").contextUsage?.usedTokens).toBe(80_000);
+    dispatchAgentEvent({ type: "context_compaction", id: "persisted", phase: "completed", sessionId: SESSION_ID }, harness.controller);
+    expect(window.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({
+      type: SESSION_CONFIG_UPDATED_EVENT, detail: { sessionId: SESSION_ID },
+    }));
+    expect(buildSessionConfig(SESSION_ID, false, "auto").contextUsage).toBeNull();
     harness.controller.clearAllStreamWatchdogs();
   });
 

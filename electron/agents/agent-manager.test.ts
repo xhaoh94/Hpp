@@ -1,3 +1,7 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { app } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const testState = vi.hoisted(() => ({
@@ -173,6 +177,97 @@ describe("AgentManager runtime updates", () => {
       configuration: "none",
       providerActivation: "none",
     });
+  });
+
+  it("保存阈值保留备份里的其他设置，解析失败时保留原文件和已生效的值", async () => {
+    const root = await mkdtemp(join(tmpdir(), "hpp-threshold-"));
+    const dataDir = join(root, "hpp-data");
+    const path = join(dataDir, "settings.json");
+    const getPath = vi.spyOn(app, "getPath").mockReturnValue(root);
+    const manager = new AgentManager();
+    try {
+      await mkdir(dataDir);
+      await writeFile(`${path}.bak`, JSON.stringify({
+        general: { planModeEnabled: true, contextCompactionThresholds: { "sample:large": 60 } },
+      }));
+      testState.createBackend.mockResolvedValueOnce(createBackend());
+      await manager.createSession("s", "pi", root);
+      const target = { sessionId: "s", model: { provider: "sample", id: "large" } };
+      manager.rememberSessionModel("s", "sample", "large", 1_000_000);
+      expect(manager.resolveSessionCompactionThreshold("s")).toBe(60);
+      await manager.setCompactionThreshold(100, target);
+      expect(JSON.parse(await readFile(path, "utf8")).general).toEqual({
+        planModeEnabled: true, contextCompactionThresholds: { "sample:large": 100 },
+      });
+      await writeFile(path, '{"general":');
+      await expect(manager.setCompactionThreshold(50, target)).rejects.toThrow("设置文件解析失败");
+      expect(await readFile(path, "utf8")).toBe('{"general":');
+      expect(manager.resolveSessionCompactionThreshold("s")).toBe(100);
+      expect(manager.hasCustomCompactionThreshold("s")).toBe(true);
+    } finally {
+      getPath.mockRestore();
+      await manager.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("仅对确认支持后台压缩的 Codex 会话采用 65%，关闭后移除默认值", async () => {
+    const manager = new AgentManager();
+    const compact = vi.fn(async () => {});
+    const send = vi.fn();
+    manager.setWindow({ webContents: { send } } as never);
+    for (const native of [true, false]) {
+      const id = native ? "modern" : "legacy";
+      testState.createBackend.mockResolvedValueOnce({ ...createBackend(), compact, prefersNativeAutoCompaction: native, nativeCompactionMode: native ? "background" : undefined });
+      await manager.createSession(id, "codex", "C:\\project");
+      manager.setSessionContextWindow(id, 1_000_000, { provider: "private", id: "custom" });
+      expect(manager.resolveSessionCompactionThreshold(id)).toBe(native ? 65 : 40);
+      manager.observeSessionEvent(id, { type: "agent_start" });
+      manager.observeSessionEvent(id, { type: "token_usage", contextTokens: 750_000 });
+      manager.observeSessionEvent(id, { type: "backend_idle" });
+      expect(compact).toHaveBeenCalledTimes(native ? 0 : 1);
+    }
+    expect(manager.getCompactionPolicies()).toEqual({
+      modern: { mode: "background", defaultThreshold: 65 },
+      legacy: { mode: "post-turn" },
+    });
+    await manager.removeSession("modern");
+    expect(send).toHaveBeenLastCalledWith("agent:compactionPolicies", { legacy: { mode: "post-turn" } });
+    await manager.shutdown();
+  });
+
+  it("CodeBuddy 保留原有的 85% 后台压缩余量，大窗口按 400K 推算", async () => {
+    const manager = new AgentManager();
+    testState.createBackend.mockResolvedValueOnce({
+      ...createBackend(), compact: vi.fn(), nativeCompactionMode: "background",
+    });
+    await manager.createSession("cb", "codebuddy", "C:\\project");
+    expect(manager.getCompactionPolicies().cb).toEqual({ mode: "background", maxDefaultThreshold: 85 });
+    manager.rememberSessionModel("cb", "private", "small-test-model", 200_000);
+    expect(manager.getCompactionSendOptions("cb").contextCompactionThreshold).toBe(85);
+    manager.rememberSessionModel("cb", "private", "large-test-model", 1_000_000);
+    expect(manager.getCompactionSendOptions("cb").contextCompactionThreshold).toBe(40);
+    await manager.shutdown();
+  });
+
+  it("私有模型首个读数就按 400K 触发，重复选中保留窗口，切换模型清除窗口", async () => {
+    const manager = new AgentManager();
+    const compact = vi.fn(async () => {});
+    testState.createBackend.mockResolvedValueOnce({ ...createBackend(), compact });
+    await manager.createSession("private", "opencode", "C:\\project");
+    const model = { provider: "private", id: "unknown-model-hpp" };
+    manager.rememberSessionModel("private", model.provider, model.id);
+    expect(manager.resolveSessionCompactionThreshold("private")).toBe(100);
+    manager.observeSessionEvent("private", { type: "agent_start" });
+    manager.observeSessionEvent("private", { type: "token_usage", contextTokens: 400_000, contextWindow: 1_000_000 });
+    expect(manager.resolveSessionCompactionThreshold("private")).toBe(40);
+    manager.observeSessionEvent("private", { type: "backend_idle" });
+    expect(compact).toHaveBeenCalledOnce();
+    manager.observeSessionEvent("private", { type: "model_changed", model });
+    expect(manager.resolveSessionCompactionThreshold("private")).toBe(40);
+    manager.observeSessionEvent("private", { type: "model_changed", model: { ...model, id: "another-private" } });
+    expect(manager.resolveSessionCompactionThreshold("private")).toBe(100);
+    await manager.shutdown();
   });
 
   it("拒绝用不同 Agent 复用已有 sessionId 的 backend", async () => {
@@ -402,6 +497,34 @@ describe("AgentManager plugin removal", () => {
 
   afterEach(async () => {
     await shutdownAgentRuntime();
+  });
+
+  it("非 V2 的 Codex 按窗口下发绝对阈值，未得到窗口时保留回合结束兜底", async () => {
+    const backend = { ...createBackend(), compact: vi.fn(), nativeCompactionMode: "token-limit" };
+    testState.createBackend.mockResolvedValueOnce(backend);
+    const id = "codex-token-limit";
+    await getHandler("agent:createSession")({}, "codex", "C:\\project", id);
+    await getHandler("agent:setModel")({}, "private", "unknown-model-hpp", id);
+    await getHandler("agent:sendMessage")({}, "hello", undefined, id);
+    expect(backend.sendMessage.mock.calls[0][2]).not.toHaveProperty("contextCompactionTokenLimit");
+    await getHandler("agent:setModel")({}, "private", "unknown-model-hpp", id, 1_000_000);
+    await getHandler("agent:sendMessage")({}, "hello again", undefined, id);
+    expect(backend.sendMessage.mock.calls[1][2]).toMatchObject({
+      contextCompactionThreshold: 40, contextCompactionTokenLimit: 400_000,
+    });
+  });
+
+  it("后台会话首轮使用选中模型的窗口下发阈值，无需等待用量事件", async () => {
+    const backend = createBackend();
+    testState.createBackend.mockResolvedValueOnce(backend);
+    const id = "background-threshold";
+    await getHandler("agent:createSession")({}, "pi", "C:\\project", id);
+    await getHandler("agent:setModel")({}, "private", "unknown-model-hpp", id, 1_000_000);
+    await getHandler("agent:sendMessage")({}, "hello", undefined, id);
+    expect(backend.sendMessage).toHaveBeenCalledWith("hello", undefined, expect.objectContaining({
+      contextCompactionThreshold: 40,
+      contextCompactionThresholdCustom: false,
+    }));
   });
 
   it("applies the generic compaction config to active supporting backends", async () => {

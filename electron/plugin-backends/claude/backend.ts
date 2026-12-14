@@ -60,6 +60,7 @@ interface AgentModel {
 }
 
 interface AgentSendOptions {
+  contextCompactionThreshold?: number;
   planModeEnabled?: boolean;
   permissionMode?: import("../../../shared/agent-permissions").AgentPermissionMode;
   displayMessage?: string;
@@ -194,6 +195,7 @@ function normalizeModels(value: unknown): AgentModel[] {
 }
 
 export class ClaudeSDKAgent {
+  readonly nativeCompactionMode = "inline" as const;
   private process: ChildProcess | null = null;
   // stdout/input can fail before the worker exits; retain the child for the
   // next dispose() so a transport failure cannot orphan it.
@@ -357,6 +359,7 @@ export class ClaudeSDKAgent {
         id: promptId,
         message,
         images,
+        contextCompactionThreshold: options?.contextCompactionThreshold,
         planModeEnabled: !!options?.planModeEnabled,
         permissionMode: options?.permissionMode || "auto",
         hostSystemPrompt: options?.hostSystemPrompt,

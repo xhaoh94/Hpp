@@ -854,6 +854,13 @@
   white-space: nowrap;
 }
 
+.project-agent-menu-separator {
+  flex: 0 0 auto;
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--border-color);
+}
+
 .braille-dot-spinner {
   display: inline-grid;
   grid-template-columns: repeat(2, 3px);

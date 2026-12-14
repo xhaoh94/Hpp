@@ -195,6 +195,13 @@ describe("ProjectCard lifecycle regression constraints", () => {
     expect(terminalRule).toContain("overflow-y: visible");
   });
 
+  it("separates entries in the overflow Agent picker", () => {
+    expect(projectCardSource).toContain("project-agent-menu-separator");
+    expect(projectCardSource).toContain("index > 0");
+    expect(projectCardSource).toContain('role="separator"');
+    expect(sidebarStyles).toContain(".project-agent-menu-separator {");
+  });
+
   it("opens the same add-project modal styling for editing name and path", () => {
     const editModal = readFileSync(new URL("./ProjectEditModal.tsx", import.meta.url), "utf8");
 

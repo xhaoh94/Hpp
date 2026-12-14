@@ -43,6 +43,12 @@ export interface AgentSendOptions {
    * （如 CodeBuddy）用它把“长任务中途不触发 Hpp 压缩”的缺口补上。
    */
   contextCompactionThreshold?: number;
+  /**
+   * 阈值是否由用户显式保存过。
+   * false 表示当前值只是 Hpp 的默认推算，支持原生默认值（如 Codex 65%）的
+   * 后端可以忽略这个百分比，使用自己的默认阈值。
+   */
+  contextCompactionThresholdCustom?: boolean;
 }
 
 export interface AgentCompactionConfigResult {

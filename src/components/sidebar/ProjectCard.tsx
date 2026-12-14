@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, useEffect, useLayoutEffect, useRef } from "react";
+import { Fragment, useCallback, useMemo, useState, useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useProjectStore, type AgentStatus, type Project, type ProjectSession } from "@/stores/project-store";
 import type { AgentDescriptor } from "@/types";
@@ -20,6 +20,7 @@ import { collectRunningSubagents } from "@/components/layout/subagentMonitorMode
 import { isDefaultWorkspaceProject, saveDefaultWorkspacePath } from "@/lib/default-workspace";
 import { shouldCreateSessionDirectly } from "@/lib/new-session-flow";
 import { ProjectEditModal } from "./ProjectEditModal";
+import { ProjectOpenMenu } from "./ProjectOpenMenu";
 import { NewSessionModal } from "./NewSessionModal";
 import { showAppAlert, showAppConfirm } from "@/lib/app-dialog";
 import { GitBranch, Pencil, Terminal, Activity, EyeOff } from "lucide-react";
@@ -481,6 +482,11 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
           title={sessionsCollapsed ? "展开会话" : "收起会话"}
         >
           <div className="project-card-actions">
+            <ProjectOpenMenu
+              projectPath={project.path}
+              triggerClassName="project-edit-btn"
+              iconSize={12}
+            />
             {isGitRepo && (
               <button
                 className="project-edit-btn"
@@ -598,21 +604,28 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
                         role="menu"
                         style={{ left: agentMenuPosition.left, top: agentMenuPosition.top }}
                       >
-                        {overflowAgents.map((agent) => (
-                          <button
-                            type="button"
-                            key={agent.id}
-                            className="project-agent-menu-item"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setShowAgentPicker(false);
-                              void handleStartAgent(agent.id);
-                            }}
-                            title={`启动 ${agent.name}`}
-                            role="menuitem"
-                          >
-                            <span>{agent.name}</span>
-                          </button>
+                        {overflowAgents.map((agent, index) => (
+                          <Fragment key={agent.id}>
+                            {index > 0 && (
+                              <div
+                                className="project-agent-menu-separator"
+                                role="separator"
+                              />
+                            )}
+                            <button
+                              type="button"
+                              className="project-agent-menu-item"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setShowAgentPicker(false);
+                                void handleStartAgent(agent.id);
+                              }}
+                              title={`启动 ${agent.name}`}
+                              role="menuitem"
+                            >
+                              <span>{agent.name}</span>
+                            </button>
+                          </Fragment>
                         ))}
                       </div>,
                       document.body

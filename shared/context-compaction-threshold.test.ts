@@ -4,6 +4,9 @@ import {
   CONTEXT_THRESHOLD_MIN,
   DEFAULT_CONTEXT_COMPACTION_THRESHOLD,
   contextCompactionThresholdKey,
+  defaultContextCompactionThreshold,
+  describeCompactionMode,
+  resolveCompactionMode,
   isContextThresholdReached,
   normalizeContextCompactionThreshold,
   normalizeContextCompactionThresholdMap,
@@ -56,10 +59,43 @@ describe("per model threshold map", () => {
   it("resolves only the model entry, otherwise the default", () => {
     const thresholds = { "relay:gpt-5.1": 60 };
     expect(resolveContextCompactionThreshold(thresholds, { provider: "relay", id: "gpt-5.1" })).toBe(60);
-    // 没配置过的模型直接回默认 100%，不再读取任何全局兜底值。
+    // 没配置过、窗口未知的模型回默认 100%。
     expect(resolveContextCompactionThreshold(thresholds, { provider: "relay", id: "other" }))
       .toBe(DEFAULT_CONTEXT_COMPACTION_THRESHOLD);
     expect(resolveContextCompactionThreshold(thresholds, null)).toBe(DEFAULT_CONTEXT_COMPACTION_THRESHOLD);
+  });
+
+  it("defaults large windows to the 400K token position", () => {
+    expect(defaultContextCompactionThreshold(400_000)).toBe(100);
+    expect(defaultContextCompactionThreshold(200_000)).toBe(100);
+    expect(defaultContextCompactionThreshold(1_000_000)).toBe(40);
+    expect(defaultContextCompactionThreshold(500_000)).toBe(80);
+    expect(defaultContextCompactionThreshold(undefined)).toBe(100);
+    // 超过 4M 时 400K 已低于滑杆下限，收敛到 10%。
+    expect(defaultContextCompactionThreshold(4_000_000)).toBe(10);
+  });
+
+  it("keeps an explicitly saved threshold even for large windows", () => {
+    const model = { provider: "relay", id: "big" };
+    expect(resolveContextCompactionThreshold({ "relay:big": 100 }, model, 1_000_000)).toBe(100);
+    expect(resolveContextCompactionThreshold({ "relay:big": 25 }, model, 1_000_000)).toBe(25);
+    expect(resolveContextCompactionThreshold({}, model, 1_000_000)).toBe(40);
+    const policy = { mode: "background", maxDefaultThreshold: 85 } as const;
+    expect(resolveContextCompactionThreshold({}, model, 200_000, policy)).toBe(85);
+    expect(resolveContextCompactionThreshold({}, model, 1_000_000, policy)).toBe(40);
+    expect(resolveContextCompactionThreshold({ "relay:big": 100 }, model, 200_000, policy)).toBe(100);
+  });
+});
+
+describe("压缩方式提示", () => {
+  it("没有可靠窗口时保留回合结束兜底，拿到窗口后显示原生压缩", () => {
+    expect(resolveCompactionMode({ mode: "token-limit" })).toBe("post-turn");
+    expect(resolveCompactionMode({ mode: "token-limit" }, 200_000)).toBe("inline");
+    expect(resolveCompactionMode({ mode: "background" })).toBe("background");
+    expect(describeCompactionMode("background", 40)).toContain("原生后台压缩");
+    expect(describeCompactionMode("inline", 40)).toContain("原生回合内压缩");
+    expect(describeCompactionMode("post-turn", 40)).toContain("回合结束");
+    expect(describeCompactionMode("background", 100)).toContain("不提前压缩");
   });
 });
 

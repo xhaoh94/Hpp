@@ -8,6 +8,7 @@ import type {
   AgentUIResponse,
 } from "../../src/types/ipc";
 import type { AgentSubagentConfig } from "../../shared/agent-subagent";
+import type { NativeCompactionMode } from "../../shared/context-compaction-threshold";
 import type { AgentBuiltinExtensionConfig } from "../../shared/agent-builtin-extensions";
 
 export interface AgentModel {
@@ -23,6 +24,8 @@ export interface AgentModel {
 }
 
 export interface AgentSendOptions extends BaseAgentSendOptions {
+  /** 仅在主进程知道模型窗口且渠道需要绝对阈值时提供。 */
+  contextCompactionTokenLimit?: number;
   displayMessage?: string;
   /** Hpp-owned policy; adapters must use a native system/developer prompt. */
   hostSystemPrompt?: string;
@@ -77,6 +80,9 @@ export interface AgentBackend {
   setThinkingLevel(level: string): Promise<void>;
   /** 手动触发一次上下文压缩；未实现的后端会返回不支持的错误。 */
   compact?(): Promise<void>;
+  /** worker 初始化后才能确认，不能从插件静态清单推断。 */
+  readonly prefersNativeAutoCompaction?: boolean;
+  readonly nativeCompactionMode?: NativeCompactionMode;
   /** 热更新通用压缩策略；未实现时在下次初始化读取。 */
   setCompactionConfig?(config: AgentCompactionConfig): Promise<void>;
   /** 热更新内置 SubAgent 配置；未实现时在下次初始化读取。 */
