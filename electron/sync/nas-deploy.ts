@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from "crypto";
 import { readFile } from "fs/promises";
+import { createServer, type AddressInfo, type Socket } from "net";
 import { join } from "path";
 import { Client } from "ssh2";
 import { app } from "electron";
 import {
   CHANNEL_SYNC_CONTAINER_NAME,
+  type ChannelSyncAccessMode,
   type ChannelSyncCheckResult,
   type ChannelSyncDeployEvent,
   type ChannelSyncDeployPhase,
@@ -50,6 +52,8 @@ export interface SshSession {
 
 export interface ConnectedSession {
   session: SshSession;
+  /** 底层 ssh2 连接，隧道转发需要直接用它。 */
+  client: Client;
   /** OpenSSH 风格的主机指纹，例如 SHA256:abc… */
   fingerprint: string;
 }
@@ -183,7 +187,7 @@ export async function connectSsh(
     },
   };
 
-  return { session, fingerprint };
+  return { session, client, fingerprint };
 }
 
 function execOnClient(client: Client, command: string, options: ExecOptions): Promise<ExecResult> {
@@ -231,6 +235,63 @@ function execOnClient(client: Client, command: string, options: ExecOptions): Pr
       if (options.stdin) channel.end(options.stdin);
     });
   });
+}
+
+/**
+ * 建立一条本地回环隧道：`127.0.0.1:<随机端口>` → 远端 `127.0.0.1:<remotePort>`。
+ *
+ * 用于「公网端口不可达」的云服务器：只要 SSH 能连上，Hpp 就能访问容器内的
+ * 服务，不再依赖云安全组或实例防火墙放行业务端口。
+ */
+export interface SshTunnel {
+  /** 本地回环地址，形如 `http://127.0.0.1:54321`。 */
+  url: string;
+  close(): Promise<void>;
+}
+
+export async function openSshTunnel(
+  credential: SshCredential,
+  remotePort: number,
+  options: { expectedFingerprint?: string; remoteHost?: string } = {},
+): Promise<SshTunnel> {
+  const connected = await connectSsh(credential, options);
+  const remoteHost = options.remoteHost || "127.0.0.1";
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => undefined);
+    connected.client.forwardOut("127.0.0.1", 0, remoteHost, remotePort, (error, stream) => {
+      if (error) {
+        socket.destroy();
+        return;
+      }
+      stream.on("error", () => socket.destroy());
+      socket.pipe(stream).pipe(socket);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const address = server.address() as AddressInfo;
+  let closed = false;
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    async close() {
+      if (closed) return;
+      closed = true;
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      connected.session.close();
+    },
+  };
 }
 
 function runPrivileged(
@@ -417,6 +478,8 @@ export interface DeployParams {
   serverSource: string;
   serviceUrl: string;
   expectedFingerprint?: string;
+  /** 访问方式：隧道模式只绑回环，公网模式维持原行为。 */
+  accessMode?: ChannelSyncAccessMode;
   onEvent?: (event: ChannelSyncDeployEvent) => void;
   /** 部署后等待 /health 的时长；测试里会调小。 */
   healthTimeoutMs?: number;
@@ -462,6 +525,30 @@ async function waitForServiceHealth(serviceUrl: string, timeoutMs = 30_000): Pro
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   return false;
+}
+
+/**
+ * 隧道模式在远端本机探测 /health：容器只绑 127.0.0.1，Hpp 这边无法直连。
+ * 建一条本地转发再 fetch，和后续备份 / 拉取走同一条路径，不依赖服务器上
+ * 有没有 curl / wget。
+ */
+async function waitForTunnelServiceHealth(
+  credential: SshCredential,
+  servicePort: number,
+  expectedFingerprint: string | undefined,
+  timeoutMs = 30_000,
+): Promise<boolean> {
+  let tunnel: SshTunnel;
+  try {
+    tunnel = await openSshTunnel(credential, servicePort, { expectedFingerprint });
+  } catch {
+    return false;
+  }
+  try {
+    return await waitForServiceHealth(tunnel.url, timeoutMs);
+  } finally {
+    await tunnel.close();
+  }
 }
 
 /**
@@ -573,7 +660,11 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
         `--name ${shellQuote(CHANNEL_SYNC_CONTAINER_NAME)}`,
         "--restart unless-stopped",
         `--user ${uid}:${gid}`,
-        `-p ${params.servicePort}:8787`,
+        // 隧道模式只绑回环：公网完全看不到这个端口，云安全组和实例防火墙
+        // 都不需要放行；Hpp 通过 SSH 本地转发访问。
+        params.accessMode === "tunnel"
+          ? `-p 127.0.0.1:${params.servicePort}:8787`
+          : `-p ${params.servicePort}:8787`,
         `-v ${shellQuote(`${params.deployPath}/data`)}:/data`,
         `-v ${shellQuote(`${params.deployPath}/server.mjs`)}:/app/server.mjs:ro`,
         `--env-file ${shellQuote(`${params.deployPath}/.env`)}`,
@@ -596,10 +687,14 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
     }
 
     emitProgress(onEvent, "verifying", "正在验证服务…");
-    const healthy = await waitForServiceHealth(
-      params.serviceUrl,
-      params.healthTimeoutMs ?? 30_000,
-    );
+    const healthy = params.accessMode === "tunnel"
+      ? await waitForTunnelServiceHealth(
+          params.credential,
+          params.servicePort,
+          fingerprint,
+          params.healthTimeoutMs ?? 30_000,
+        )
+      : await waitForServiceHealth(params.serviceUrl, params.healthTimeoutMs ?? 30_000);
     if (!healthy) {
       const logs = await runPrivileged(
         session,
@@ -609,7 +704,9 @@ export async function deployChannelSyncService(params: DeployParams): Promise<De
       emitLog(onEvent, "verifying", logs.stdout || logs.stderr);
       return {
         success: false,
-        error: `容器已创建，但 ${params.serviceUrl}/health 无响应。请检查端口是否被防火墙拦截。`,
+        error: params.accessMode === "tunnel"
+          ? "容器已创建，但服务没有响应：请查看上面的容器日志。"
+          : `容器已创建，但 ${params.serviceUrl}/health 无响应。请检查端口是否被防火墙拦截。`,
         fingerprint,
         uid,
         gid,
@@ -687,7 +784,7 @@ export async function checkChannelSyncTarget(params: CheckParams): Promise<Chann
     serviceOk: false,
     error:
       status === "running"
-        ? `容器在运行，但 ${params.serviceUrl}/health 不通：检查端口映射和飞牛防火墙。`
+        ? `容器在运行，但 ${params.serviceUrl}/health 不通：检查端口映射和防火墙；云服务器还需在安全组入方向放行 ${params.servicePort} 端口。`
         : undefined,
     checkedAt,
   };

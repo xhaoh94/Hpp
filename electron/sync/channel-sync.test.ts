@@ -93,7 +93,12 @@ function samplePayload(providerId = "provider-1") {
   };
 }
 
-async function seedTarget(host: string, port: number, token = TOKEN) {
+async function seedTarget(
+  host: string,
+  port: number,
+  token = TOKEN,
+  options: { accessMode?: "tunnel" | "http"; sshPort?: number; password?: string; sshUser?: string } = {},
+) {
   await mkdir(join(testState.userDataDir, "hpp-data"), { recursive: true });
   await writeFile(
     storePath(),
@@ -105,11 +110,13 @@ async function seedTarget(host: string, port: number, token = TOKEN) {
           id: "t1",
           name: "测试 NAS",
           host,
-          sshPort: 22,
-          sshUser: "root",
+          sshPort: options.sshPort ?? 22,
+          sshUser: options.sshUser ?? "root",
           servicePort: port,
           deployPath: "/opt/hpp-channel-sync",
           image: "node:22-alpine",
+          ...(options.accessMode ? { accessMode: options.accessMode } : {}),
+          encryptedPassword: options.password ? enc(options.password) : undefined,
           encryptedToken: token ? enc(token) : undefined,
         },
       ],
@@ -463,6 +470,42 @@ describe("备份与拉取", () => {
     }
   });
 
+  it("隧道模式通过 SSH 转发完成备份和拉取，不需要公网端口", async () => {
+    const server = createChannelSyncServer({
+      dataDir: await mkdtemp(join(tmpdir(), "hpp-nas-")),
+      token: TOKEN,
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address()!.port;
+    const nas = await startFakeNas({ password: "secret" });
+    try {
+      await seedTarget("127.0.0.1", port, TOKEN, {
+        accessMode: "tunnel",
+        sshPort: nas.port,
+        sshUser: "tester",
+        password: "secret",
+      });
+
+      // 服务只监听回环地址：不建隧道就完全访问不到。
+      const result = await backupChannelConfigs(samplePayload());
+      expect(result.success).toBe(true);
+      expect(result.revision).toBe(1);
+
+      const pulled = await pullChannelConfigs();
+      expect(pulled.success).toBe(true);
+      expect(pulled.data?.agents.pi.providers[0].apiKey).toBe("sk-test");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("隧道模式缺少 SSH 凭据时给出明确提示", async () => {
+    await seedTarget("127.0.0.1", 8787, TOKEN, { accessMode: "tunnel" });
+    const result = await backupChannelConfigs(samplePayload());
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("SSH 凭据");
+  });
+
   it("NAS 上没有备份时拉取给出提示", async () => {
     const server = createChannelSyncServer({
       dataDir: await mkdtemp(join(tmpdir(), "hpp-nas-")),
@@ -763,6 +806,40 @@ describe("探测与部署", () => {
     expect(status.configured).toBe(true);
     expect(status.tokenSet).toBe(true);
     expect(status.tokenPreview).not.toContain(TOKEN);
+  });
+
+  it("隧道模式部署时只绑回环端口，公网不可见", async () => {
+    const commands: string[] = [];
+    const base = defaultExecHandler();
+    const nas = await startFakeNas({
+      exec: (command) => {
+        commands.push(command);
+        return base(command);
+      },
+    });
+    const serviceUrl = await startFakeHealthServer(200);
+    const servicePort = Number(new URL(serviceUrl).port);
+
+    const created = await saveChannelSyncTarget({
+      host: "127.0.0.1",
+      sshPort: nas.port,
+      sshUser: "tester",
+      password: "secret",
+      servicePort,
+      deployPath: "/opt/hpp-channel-sync",
+      accessMode: "tunnel",
+    });
+
+    const result = await deployChannelSyncTargetById(created.target!.id);
+    expect(result.success).toBe(true);
+    expect(created.target?.accessMode).toBe("tunnel");
+    expect(
+      commands.some(
+        (command) =>
+          command.includes("docker run") && command.includes(`-p 127.0.0.1:${servicePort}:8787`),
+      ),
+    ).toBe(true);
+    expect(commands.some((command) => command.includes(`-p ${servicePort}:8787`))).toBe(false);
   });
 
   it("换机后可以直接接管已有部署，不重新部署", async () => {

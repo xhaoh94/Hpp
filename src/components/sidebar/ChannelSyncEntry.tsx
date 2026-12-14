@@ -25,6 +25,7 @@ import {
   countChannelSyncProviders,
   describeChannelSyncTargetStatus,
   formatChannelSyncTimestamp,
+  type ChannelSyncAccessMode,
   type ChannelSyncAuthMethod,
   type ChannelSyncCredentialOverride,
 } from "@shared/channel-sync";
@@ -81,6 +82,8 @@ type EditorState = {
   servicePort: string;
   deployPath: string;
   image: string;
+  /** 访问方式：隧道不需要开放公网端口；旧目标为 http。 */
+  accessMode: ChannelSyncAccessMode;
   probe: ChannelSyncProbeResult | null;
   /** 本地是否已经保存了该目标的服务 Token。 */
   hasToken: boolean;
@@ -105,6 +108,8 @@ const emptyEditor = (): EditorState => ({
   servicePort: String(CHANNEL_SYNC_DEFAULT_PORT),
   deployPath: CHANNEL_SYNC_DEFAULT_DEPLOY_PATH,
   image: CHANNEL_SYNC_DEFAULT_IMAGE,
+  // 新目标默认走 SSH 隧道：云服务器的安全组默认只开 22，隧道能直接绕开。
+  accessMode: "tunnel",
   probe: null,
   hasToken: false,
   testing: false,
@@ -127,6 +132,7 @@ function editorFromTarget(target: ChannelSyncTargetView): EditorState {
     servicePort: String(target.servicePort),
     deployPath: target.deployPath,
     image: target.image,
+    accessMode: target.accessMode || "http",
   };
 }
 
@@ -489,6 +495,7 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
       servicePort: Number(editor.servicePort),
       deployPath: editor.deployPath.trim(),
       image: editor.image.trim(),
+      accessMode: editor.accessMode,
       ...(includePassword ? { password: editor.password } : {}),
       ...(includePrivateKey ? { privateKeyPath: editor.privateKeyPath.trim() } : {}),
       ...(includePassphrase ? { passphrase: editor.passphrase } : {}),
@@ -736,6 +743,16 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
                                 }
                               >
                                 {describeChannelSyncTargetStatus(target.lastStatus)}
+                              </span>
+                              <span
+                                className="channel-sync-badge"
+                                title={
+                                  target.accessMode === "tunnel"
+                                    ? "通过 SSH 隧道访问，无需开放公网端口"
+                                    : "通过公网 HTTP 访问，需要在服务器放行端口"
+                                }
+                              >
+                                {target.accessMode === "tunnel" ? "隧道" : "公网"}
                               </span>
                             </div>
                             <div className="channel-sync-target-row">
@@ -1175,6 +1192,32 @@ export function ChannelSyncEntry({ collectPayload, onPulled }: ChannelSyncEntryP
                     </div>
                   </>
                 )}
+                <label className="channel-sync-field channel-sync-field-wide">
+                  <span>访问方式</span>
+                  <select
+                    value={editor.accessMode}
+                    onChange={(event) =>
+                      setEditor((current) =>
+                        current
+                          ? {
+                              ...current,
+                              accessMode: event.target.value as ChannelSyncAccessMode,
+                            }
+                          : current,
+                      )
+                    }
+                    disabled={editor.saving || editor.testing}
+                  >
+                    <option value="tunnel">SSH 隧道（推荐，无需开放端口）</option>
+                    <option value="http">公网 HTTP（需要放行端口）</option>
+                  </select>
+                  <small>
+                    {editor.accessMode === "tunnel"
+                      ? "容器只监听服务器本机，Hpp 通过 SSH 转发访问；云安全组和实例防火墙都不用配置。"
+                      : "直接访问 http://地址:端口；云服务器需要在安全组和系统防火墙放行该端口。"}
+                  </small>
+                  <small>切换访问方式后，重新部署一次才会按新方式绑定端口。</small>
+                </label>
                 <label className="channel-sync-field">
                   <span>服务端口</span>
                   <input

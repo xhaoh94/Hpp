@@ -41,6 +41,7 @@ import {
   checkChannelSyncTarget,
   createChannelSyncToken,
   deployChannelSyncService,
+  openSshTunnel,
   probeChannelSyncTarget,
   readNasServerSource,
   readRemoteChannelSyncToken,
@@ -81,6 +82,11 @@ interface StoredFile {
 interface ServiceEndpoint {
   serviceUrl: string;
   token: string;
+}
+
+/** 一次同步操作使用的服务地址：隧道模式会多一个关闭动作。 */
+interface ServiceAccess extends ServiceEndpoint {
+  close: () => Promise<void>;
 }
 
 class ChannelSyncHttpError extends Error {
@@ -139,6 +145,7 @@ function normalizeTarget(value: unknown): ChannelSyncTarget | undefined {
     deployPath:
       typeof value.deployPath === "string" ? value.deployPath : CHANNEL_SYNC_DEFAULT_DEPLOY_PATH,
     image: typeof value.image === "string" ? value.image : CHANNEL_SYNC_DEFAULT_IMAGE,
+    accessMode: value.accessMode === "tunnel" ? "tunnel" : "http",
   });
   if (!validated.ok) return undefined;
   return {
@@ -286,6 +293,7 @@ function toView(
     servicePort: target.servicePort,
     deployPath: target.deployPath,
     image: target.image,
+    accessMode: target.accessMode === "tunnel" ? "tunnel" : "http",
     serviceUrl: buildChannelSyncServiceUrl(target.host, target.servicePort),
     hostFingerprint: target.hostFingerprint,
     lastDeployAt: target.lastDeployAt,
@@ -400,13 +408,56 @@ async function resolveCredential(
   };
 }
 
-function serviceEndpoint(target: ChannelSyncTarget): ServiceEndpoint | null {
-  const token = decryptSecret(target.encryptedToken);
-  if (!token) return null;
-  return {
-    serviceUrl: buildChannelSyncServiceUrl(target.host, target.servicePort),
-    token,
-  };
+/**
+ * 打开一次服务访问。
+ *
+ * - 公网模式直接用 `http://host:servicePort`；
+ * - 隧道模式通过 SSH 本地转发访问容器，不依赖服务器放行任何入站端口。
+ *
+ * 调用方必须在请求结束后 `close()`，否则 SSH 连接会一直挂着。
+ */
+async function openServiceAccess(
+  target: ChannelSyncTarget,
+  options: { token?: string; credential?: SshCredential } = {},
+): Promise<{ ok: true; access: ServiceAccess } | { ok: false; error: string }> {
+  const token = options.token ?? decryptSecret(target.encryptedToken);
+  if (!token) {
+    return { ok: false, error: "当前目标还没有服务 Token，请先部署或填写。" };
+  }
+  if (target.accessMode !== "tunnel") {
+    return {
+      ok: true,
+      access: {
+        serviceUrl: buildChannelSyncServiceUrl(target.host, target.servicePort),
+        token,
+        close: async () => undefined,
+      },
+    };
+  }
+
+  const resolved = options.credential
+    ? { credential: options.credential }
+    : await resolveCredential(target);
+  if (!resolved.credential) {
+    return {
+      ok: false,
+      error: `SSH 隧道模式需要可用的 SSH 凭据：${resolved.error || "请填写并保存 SSH 密码或私钥。"}`,
+    };
+  }
+  try {
+    const tunnel = await openSshTunnel(resolved.credential, target.servicePort, {
+      expectedFingerprint: target.hostFingerprint,
+    });
+    return {
+      ok: true,
+      access: { serviceUrl: tunnel.url, token, close: () => tunnel.close() },
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `SSH 隧道建立失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 }
 
 async function requestJson(
@@ -531,6 +582,9 @@ export async function saveChannelSyncTarget(input: unknown): Promise<ChannelSync
       : CHANNEL_SYNC_DEFAULT_PORT,
     deployPath: typeof input.deployPath === "string" ? input.deployPath : undefined,
     image: typeof input.image === "string" ? input.image : undefined,
+    accessMode: input.accessMode === "tunnel"
+      ? "tunnel"
+      : input.accessMode === "http" ? "http" : undefined,
   });
   if (!validated.ok) return { success: false, error: validated.error };
 
@@ -616,6 +670,10 @@ export async function saveChannelSyncTarget(input: unknown): Promise<ChannelSync
       const target: ChannelSyncTarget = {
         id: savedId,
         ...validated.value,
+        // 编辑请求没带访问方式时沿用原值，避免把隧道目标悄悄改回公网。
+        accessMode: input.accessMode === "tunnel" || input.accessMode === "http"
+          ? input.accessMode
+          : existing?.accessMode || "http",
         authMethod,
         // undefined 表示沿用已有密码；空字符串表示显式清除；切换认证方式时清掉旧值。
         encryptedPassword:
@@ -736,7 +794,9 @@ export async function getChannelSyncStatus(): Promise<ChannelSyncStatus> {
     };
   }
   const token = decryptSecret(target.encryptedToken);
-  const endpoint = token
+  // 隧道模式不在这里主动建连：状态卡片刷新频繁，走本地记录即可，
+  // 真正的 revision 会在备份 / 拉取时随操作更新。
+  const endpoint = token && target.accessMode !== "tunnel"
     ? { serviceUrl: buildChannelSyncServiceUrl(target.host, target.servicePort), token }
     : null;
   // 有 Token 就问一次服务器；问不到（离线/未部署）才退回本地记录。
@@ -763,15 +823,15 @@ export async function getChannelSyncStatus(): Promise<ChannelSyncStatus> {
   };
 }
 
-/** 只测 HTTP 服务，不涉及 SSH。 */
+/** 测一次服务是否可用；隧道模式会临时建立 SSH 转发。 */
 export async function testChannelSyncConnection(): Promise<ChannelSyncTestResult> {
   const file = await readStored();
   const target = activeTarget(file);
   if (!target) return { success: false, error: "还没有添加渠道配置服务器。" };
-  const endpoint = serviceEndpoint(target);
-  if (!endpoint) return { success: false, error: "当前目标还没有服务 Token，请先部署或填写。" };
+  const opened = await openServiceAccess(target);
+  if (!opened.ok) return { success: false, error: opened.error };
   try {
-    const result = await requestJson(endpoint, "/health");
+    const result = await requestJson(opened.access, "/health");
     requireOk(result);
     if (!isRecord(result.body) || result.body.ok !== true) {
       return { success: false, error: "服务响应格式不符合预期，确认地址指向 hpp-channel-sync。" };
@@ -780,6 +840,8 @@ export async function testChannelSyncConnection(): Promise<ChannelSyncTestResult
     return { success: true, revision };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    await opened.access.close();
   }
 }
 
@@ -834,14 +896,19 @@ export async function checkChannelSyncTargetById(
   if (!target) return { success: false, status: "unknown", error: "目标不存在。" };
 
   const resolved = await resolveCredential(target, overridePassword);
+  // 隧道模式先建本地转发：health 检查不再依赖服务器放行业务端口。
+  const access = target.accessMode === "tunnel" ? await openServiceAccess(target) : null;
   const result = await checkChannelSyncTarget({
     credential: resolved.credential,
-    serviceUrl: buildChannelSyncServiceUrl(target.host, target.servicePort),
+    serviceUrl: access?.ok
+      ? access.access.serviceUrl
+      : buildChannelSyncServiceUrl(target.host, target.servicePort),
     expectedFingerprint: target.hostFingerprint,
     image: target.image,
     servicePort: target.servicePort,
     deployPath: target.deployPath,
   });
+  if (access?.ok) await access.access.close();
 
   await mutateStored((current) => ({
     ...current,
@@ -943,9 +1010,15 @@ async function inspectExistingDeployment(
     };
   }
 
-  const serviceUrl = buildChannelSyncServiceUrl(target.host, target.servicePort);
+  const opened = await openServiceAccess(target, { token: remote.token, credential });
+  if (!opened.ok) {
+    return {
+      kind: "invalid",
+      error: `服务器上已有容器，但服务不可达：${opened.error}`,
+    };
+  }
   try {
-    const result = await requestJson({ serviceUrl, token: remote.token }, "/health");
+    const result = await requestJson(opened.access, "/health");
     requireOk(result);
     if (!isRecord(result.body) || result.body.ok !== true) {
       return {
@@ -958,6 +1031,8 @@ async function inspectExistingDeployment(
       kind: "invalid",
       error: `服务器上已有容器，但服务不可达：${error instanceof Error ? error.message : String(error)}`,
     };
+  } finally {
+    await opened.access.close();
   }
 
   return { kind: "adopted", token: remote.token, fingerprint: remote.fingerprint };
@@ -1056,6 +1131,7 @@ export async function deployChannelSyncTargetById(
     serverSource,
     serviceUrl,
     expectedFingerprint: target.hostFingerprint,
+    accessMode: target.accessMode,
     onEvent,
   });
 
@@ -1171,18 +1247,18 @@ export async function backupChannelConfigs(payload: unknown): Promise<ChannelSyn
   if (!target) {
     return { success: false, error: "还没有添加渠道配置服务器。", agentCount, providerCount };
   }
-  const endpoint = serviceEndpoint(target);
-  if (!endpoint) {
+  const opened = await openServiceAccess(target);
+  if (!opened.ok) {
     return {
       success: false,
-      error: "当前目标还没有服务 Token，请先部署或填写。",
+      error: opened.error,
       agentCount,
       providerCount,
     };
   }
 
   try {
-    const result = await requestJson(endpoint, CHANNEL_SYNC_SNAPSHOT_PATH, {
+    const result = await requestJson(opened.access, CHANNEL_SYNC_SNAPSHOT_PATH, {
       method: "PUT",
       body: JSON.stringify(payload),
     });
@@ -1215,6 +1291,8 @@ export async function backupChannelConfigs(payload: unknown): Promise<ChannelSyn
       ),
     })).catch(() => undefined);
     return { success: false, error: message, agentCount, providerCount };
+  } finally {
+    await opened.access.close();
   }
 }
 
@@ -1223,13 +1301,11 @@ export async function pullChannelConfigs(): Promise<ChannelSyncPullResult> {
   const file = await readStored();
   const target = activeTarget(file);
   if (!target) return { success: false, error: "还没有添加渠道配置服务器。" };
-  const endpoint = serviceEndpoint(target);
-  if (!endpoint) {
-    return { success: false, error: "当前目标还没有服务 Token，请先部署或填写。" };
-  }
+  const opened = await openServiceAccess(target);
+  if (!opened.ok) return { success: false, error: opened.error };
 
   try {
-    const result = await requestJson(endpoint, CHANNEL_SYNC_SNAPSHOT_PATH);
+    const result = await requestJson(opened.access, CHANNEL_SYNC_SNAPSHOT_PATH);
     requireOk(result);
     if (!isRecord(result.body) || !isValidAgentConfigExport(result.body.payload)) {
       return { success: false, error: "服务器上的数据不是有效的 Hpp 渠道配置包。" };
@@ -1262,6 +1338,8 @@ export async function pullChannelConfigs(): Promise<ChannelSyncPullResult> {
       ),
     })).catch(() => undefined);
     return { success: false, error: message };
+  } finally {
+    await opened.access.close();
   }
 }
 

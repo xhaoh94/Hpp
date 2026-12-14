@@ -1,5 +1,5 @@
 import { createServer, type Server as HttpServer } from "http";
-import { AddressInfo } from "net";
+import { connect, AddressInfo } from "net";
 import { Server, utils } from "ssh2";
 import type { ExecResult } from "../nas-deploy";
 
@@ -53,6 +53,16 @@ export async function startFakeNas(options: FakeNasOptions = {}): Promise<FakeNa
     });
 
     client.on("ready", () => {
+      // SSH 本地转发（direct-tcpip）：Hpp 的隧道模式会连远端 127.0.0.1:port。
+      // 测试里的「远端服务」就跑在同一台机器的回环地址上，直接桥接即可。
+      client.on("tcpip", (accept, _reject, info) => {
+        const stream = accept();
+        const target = connect(info.destPort, "127.0.0.1");
+        target.on("error", () => stream.close());
+        stream.on("error", () => target.destroy());
+        stream.pipe(target).pipe(stream);
+      });
+
       client.on("session", (accept) => {
         const session = accept();
 

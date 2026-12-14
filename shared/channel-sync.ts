@@ -198,6 +198,19 @@ export type ChannelSyncTargetStatus =
 /** SSH 认证方式：密码，或私钥文件。 */
 export type ChannelSyncAuthMethod = "password" | "key";
 
+/**
+ * Hpp 访问同步服务的方式。
+ *
+ * - `tunnel`（推荐）：容器只绑 127.0.0.1，Hpp 通过 SSH 本地转发访问。
+ *   不依赖公网入站端口，云服务器安全组、实例防火墙都不用配置。
+ * - `http`：直接访问 `http://host:port`，需要服务器放行该端口。
+ *   手动部署、或客户端没有 SSH 凭据时使用。
+ *
+ * 旧目标没有这个字段：一律按 `http` 处理，保持原有行为。
+ */
+export type ChannelSyncAccessMode = "tunnel" | "http";
+
+
 export interface ChannelSyncTarget {
   id: string;
   name: string;
@@ -224,6 +237,8 @@ export interface ChannelSyncTarget {
   deployPath: string;
   /** 运行服务的镜像，默认 node:22-alpine。 */
   image: string;
+  /** 访问方式；旧目标缺省按 http 处理。 */
+  accessMode?: ChannelSyncAccessMode;
   /** 首次连接记录的 SSH 主机指纹，用于防中间人。 */
   hostFingerprint?: string;
   lastDeployAt?: string;
@@ -254,6 +269,8 @@ export interface ChannelSyncTargetView {
   servicePort: number;
   deployPath: string;
   image: string;
+  /** 当前访问方式；旧目标为 http。 */
+  accessMode: ChannelSyncAccessMode;
   /** 由 host + servicePort 派生。 */
   serviceUrl: string;
   hostFingerprint?: string;
@@ -304,6 +321,8 @@ export interface ChannelSyncTargetInput {
   servicePort?: number;
   deployPath?: string;
   image?: string;
+  /** 访问方式；不传时按 http 处理（旧调用方保持原行为）。 */
+  accessMode?: ChannelSyncAccessMode;
 }
 
 /** 远端容器的固定名字，重复部署时据此更新而不是叠加。 */
@@ -386,6 +405,7 @@ export function validateChannelSyncTargetInput(input: ChannelSyncTargetInput):
         servicePort: number;
         deployPath: string;
         image: string;
+        accessMode: ChannelSyncAccessMode;
       };
     }
   | { ok: false; error: string } {
@@ -427,7 +447,12 @@ export function validateChannelSyncTargetInput(input: ChannelSyncTargetInput):
   }
 
   const name = (input.name || "").trim() || host;
-  return { ok: true, value: { name, host, sshPort, sshUser, servicePort, deployPath, image } };
+  // 只有显式选择隧道才切换：所有旧调用（包括旧配置读盘）都保持公网 HTTP。
+  const accessMode: ChannelSyncAccessMode = input.accessMode === "tunnel" ? "tunnel" : "http";
+  return {
+    ok: true,
+    value: { name, host, sshPort, sshUser, servicePort, deployPath, image, accessMode },
+  };
 }
 
 /** 默认部署目录应当与发行版无关，不能绑定某一台设备的私有路径。 */
