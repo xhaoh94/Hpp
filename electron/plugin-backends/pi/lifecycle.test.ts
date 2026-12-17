@@ -1034,4 +1034,50 @@ describe("Pi lifecycle", () => {
     }));
     agent.dispose();
   });
+
+  it("filters startup MCP notices instead of creating a chat message", () => {
+    const events: AgentEvent[] = [];
+    const agent = new PiSDKAgent("hpp-session", (event) => events.push(event as AgentEvent));
+    const worker = new FakePiProcess();
+    const internals = agent as unknown as {
+      process: FakePiProcess;
+      handleWorkerMessage: (message: Record<string, unknown>, sourceChild?: object) => void;
+    };
+    internals.process = worker;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      internals.handleWorkerMessage({
+        type: "extension_ui_request",
+        request: {
+          id: "mcp-notice",
+          method: "notify",
+          notifyType: "warning",
+          message: "MCP servers need attention:\n  concat: failed: MCP connection closed\nRun /mcp to fix.",
+        },
+      }, worker);
+      internals.handleWorkerMessage({
+        type: "extension_ui_request",
+        request: { id: "mcp-unreachable", method: "notify", message: "MCP tools are only reachable from the codemode tool" },
+      }, worker);
+      internals.handleWorkerMessage({
+        type: "extension_ui_request",
+        request: { id: "mcp-load-failed", method: "notify", message: "MCP failed to load: boom" },
+      }, worker);
+
+      expect(events).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(3);
+
+      internals.handleWorkerMessage({
+        type: "extension_ui_request",
+        request: { id: "plain-notice", method: "notify", message: "普通通知" },
+      }, worker);
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "process_event",
+        title: "普通通知",
+      }));
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

@@ -1729,10 +1729,12 @@ export class PiSDKAgent {
     if (!method) return;
     if (method === "notify") {
       const message = optionalString(requestRecord.message) || "Pi 通知";
-      // MCP 不可达是配置问题（缺少 codemode/tool_search），每次新建会话都会重复；
-      // 它属于设置层面的提示，不该作为对话里的流程条目出现。
-      if (/MCP tools are only reachable/i.test(message)) {
-        console.warn("[pi] MCP tools are unreachable:", message);
+      // Pi 的 MCP 扩展在会话启动后异步连接 server，失败时用 notify 报告配置问题
+      // （server 不存在 / 连接关闭 / 缺少 codemode 等）。这些属于设置层面的提示，
+      // 每次新建会话都会重复，不该作为对话里的流程条目出现：否则用户只是开了新会话、
+      // 什么都没运行，也会凭空多出一条带「处理耗时」的助手消息。
+      if (/^MCP (?:tools are only reachable|servers need attention|failed to load)/i.test(message)) {
+        console.warn("[pi] MCP startup notice:", message);
         return;
       }
       this.emitEvent({
