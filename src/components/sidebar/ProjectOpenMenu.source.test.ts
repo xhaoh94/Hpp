@@ -11,7 +11,9 @@ describe("project open menu", () => {
     expect(source).toContain("listInstalledEditors()");
     expect(source).toContain("openProjectInEditor(projectPath, editorId)");
     expect(source).toContain("openProjectInTerminal(projectPath)");
+    expect(source).toContain("revealPath(projectPath)");
     expect(source).toContain("在终端打开");
+    expect(source).toContain("在资源管理器打开");
     expect(source).toContain('className="editor-app-menu"');
     expect(source).toContain("EditorAppIcon");
     expect(source).not.toContain("editorBridgeListTargets()");

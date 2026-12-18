@@ -202,25 +202,17 @@ describe("ProjectCard lifecycle regression constraints", () => {
     expect(sidebarStyles).toContain(".project-agent-menu-separator {");
   });
 
-  it("opens the same add-project modal styling for editing name and path", () => {
-    const editModal = readFileSync(new URL("./ProjectEditModal.tsx", import.meta.url), "utf8");
-
-    expect(projectCardSource).toContain("setShowEdit(true)");
-    expect(projectCardSource).toContain("<ProjectEditModal");
-    expect(projectCardSource).toContain("updateProject(project.id, { name, path })");
-    expect(editModal).toContain('className="project-form project-modal"');
-    expect(editModal).toContain('className="input-field path-input"');
-    expect(editModal).toContain("window.electronAPI.openDirectory()");
+  it("does not expose project editing on cards", () => {
+    expect(projectCardSource).not.toContain("ProjectEditModal");
+    expect(projectCardSource).not.toContain("setShowEdit");
+    expect(projectCardSource).not.toContain("handleSaveProjectEdit");
+    expect(projectCardSource).not.toContain("updateProject");
+    expect(projectCardSource).not.toContain("saveDefaultWorkspacePath");
+    expect(projectCardSource).not.toContain("syncDefaultWorkspace");
   });
 
-  // 默认工作区是内置卡片：路径只能存在设置里，否则两处各存一份、重启后互相覆盖。
-  it("keeps the built-in default workspace path in settings and hides its delete button", () => {
-    const saveHandler = projectCardSource.slice(
-      projectCardSource.indexOf("const handleSaveProjectEdit"),
-      projectCardSource.indexOf("const handleDeleteProject"),
-    );
-    expect(saveHandler).toContain("saveDefaultWorkspacePath(path)");
-    expect(saveHandler).toContain("syncDefaultWorkspace(path)");
+  // 默认工作区名称固定、目录也不可修改，卡片上没有可编辑项，隐藏删除按钮。
+  it("hides delete action on the built-in default workspace card", () => {
     expect(projectCardSource).toContain("{!isDefaultWorkspace && (");
     expect(projectViewSource).toContain("defaultWorkspaceProject");
     expect(projectViewSource).toContain("draggableProjects = visibleProjects.filter");

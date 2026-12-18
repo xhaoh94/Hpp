@@ -17,13 +17,12 @@ import { discardSessionsCompletely } from "@/lib/session-discard";
 import { calculateVisibleAgentCount } from "@/lib/agent-shortcuts-layout";
 import { resolveAgentMenuPosition } from "@/lib/agent-menu-position";
 import { collectRunningSubagents } from "@/components/layout/subagentMonitorModel";
-import { isDefaultWorkspaceProject, saveDefaultWorkspacePath } from "@/lib/default-workspace";
+import { isDefaultWorkspaceProject } from "@/lib/default-workspace";
 import { shouldCreateSessionDirectly } from "@/lib/new-session-flow";
-import { ProjectEditModal } from "./ProjectEditModal";
 import { ProjectOpenMenu } from "./ProjectOpenMenu";
 import { NewSessionModal } from "./NewSessionModal";
 import { showAppAlert, showAppConfirm } from "@/lib/app-dialog";
-import { GitBranch, Pencil, Terminal, Activity, EyeOff } from "lucide-react";
+import { GitBranch, Terminal, Activity, EyeOff } from "lucide-react";
 
 const AGENT_SETTINGS_UPDATED_EVENT = "agent-settings-updated";
 
@@ -69,17 +68,13 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
   const {
     removeProject,
     removeSession,
-    updateProject,
     setProjectSessionsCollapsed,
-    syncDefaultWorkspace,
     activeProjectId,
     activeSessionId,
   } = useProjectStore(useShallow((state) => ({
     removeProject: state.removeProject,
     removeSession: state.removeSession,
-    updateProject: state.updateProject,
     setProjectSessionsCollapsed: state.setProjectSessionsCollapsed,
-    syncDefaultWorkspace: state.syncDefaultWorkspace,
     activeProjectId: state.activeProjectId,
     activeSessionId: state.activeSessionId,
   })));
@@ -102,7 +97,6 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
     return next;
   }));
   const [showHistory, setShowHistory] = useState(false);
-  const [showEdit, setShowEdit] = useState(false);
   // 展开/收起状态跟着项目走：手动切换过就用记住的值，从未切换过才用启动默认。
   const [sessionsCollapsed, setSessionsCollapsed] = useState(
     () => project.sessionsCollapsed ?? initialSessionsCollapsed,
@@ -345,17 +339,6 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
 
   const isDefaultWorkspace = isDefaultWorkspaceProject(project);
 
-  // 默认工作区的路径只存设置里：卡片编辑与设置页写同一个字段，否则两处各存一份、重开就打架。
-  const handleSaveProjectEdit = ({ name, path }: { name: string; path: string }) => {
-    if (isDefaultWorkspace) {
-      void saveDefaultWorkspacePath(path)
-        .then(() => syncDefaultWorkspace(path))
-        .catch((error: unknown) => showAppAlert(`保存失败：${getErrorMessage(error)}`));
-      return;
-    }
-    updateProject(project.id, { name, path });
-  };
-
   const handleDeleteProject = () => {
     const sessionIds = project.sessions.map((session) => session.id);
     void Promise.allSettled(sessionIds.map((sessionId) => SessionCommandCoordinator.closeSession(sessionId)))
@@ -510,17 +493,6 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
               aria-label={`临时隐藏项目：${project.name}`}
             >
               <EyeOff size={12} strokeWidth={1.8} />
-            </button>
-            <button
-              className="project-edit-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                setShowEdit(true);
-              }}
-              title="编辑项目名称与路径"
-              aria-label={`编辑项目：${project.name}`}
-            >
-              <Pencil size={12} strokeWidth={1.8} />
             </button>
             {project.sessions.some(s => s.closed) && (
               <button
@@ -739,14 +711,6 @@ export function ProjectCard({ project, initialSessionsCollapsed = false, isGitRe
             );
           })}
         </div>
-      )}
-
-      {showEdit && (
-        <ProjectEditModal
-          project={project}
-          onClose={() => setShowEdit(false)}
-          onSubmit={handleSaveProjectEdit}
-        />
       )}
 
       {newSessionAgent && (

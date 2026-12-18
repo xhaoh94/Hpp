@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
-import { ExternalLink, SquareTerminal } from "lucide-react";
+import { ExternalLink, FolderOpen, SquareTerminal } from "lucide-react";
 import { showFloatingToastMessage } from "@/lib/floating-toast";
 import "./FileTree.css";
 
@@ -104,6 +104,16 @@ export function ProjectOpenMenu({
     if (!result.success) showFloatingToastMessage(result.error || "无法在终端中打开项目", "error");
   }, [projectPath]);
 
+  const openInExplorer = useCallback(async () => {
+    setMenu(null);
+    if (!projectPath) return;
+    const result = await window.electronAPI.revealPath(projectPath).catch(() => ({
+      success: false,
+      error: "打开资源管理器失败",
+    }));
+    if (!result.success) showFloatingToastMessage(result.error || "无法在资源管理器中打开项目", "error");
+  }, [projectPath]);
+
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
@@ -138,7 +148,7 @@ export function ProjectOpenMenu({
             left: Math.min(menu.x, window.innerWidth - 220),
             top: Math.min(
               menu.y,
-              Math.max(8, window.innerHeight - 44 - (menu.targets.length + 1) * 40),
+              Math.max(8, window.innerHeight - 44 - (menu.targets.length + 2) * 40),
             ),
           }}
           onPointerDown={(event) => event.stopPropagation()}
@@ -154,6 +164,10 @@ export function ProjectOpenMenu({
             </button>
           ))}
           {menu.targets.length > 0 && <div className="editor-app-menu-separator" />}
+          <button type="button" onClick={() => void openInExplorer()}>
+            <FolderOpen className="editor-app-icon" size={20} strokeWidth={1.8} aria-hidden="true" />
+            <span>在资源管理器打开</span>
+          </button>
           <button type="button" onClick={() => void openInTerminal()}>
             <SquareTerminal className="editor-app-icon" size={20} strokeWidth={1.8} aria-hidden="true" />
             <span>在终端打开</span>
